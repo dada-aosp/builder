@@ -1,0 +1,226 @@
+From 2ae669580fbb5eccd4565b1a5bef3e9206ff800c Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 00:00:00 +0800
+Subject: [PATCH 1/4] display-core: Support Xiaomi RGB notifier and tenth-mm
+ panel dimensions
+
+---
+ include/display_properties.h      |  1 +
+ sdm/libs/dal/hw_device_drm.cpp    | 16 ++++++---
+ sdmclient/sdm_display_builtin.cpp | 14 ++++++++
+ sdmclient/sdm_display_builtin.h   |  4 +++
+ sdmclient/xiaomi_rgb_notifier.cpp | 57 +++++++++++++++++++++++++++++++
+ sdmclient/xiaomi_rgb_notifier.h   | 42 +++++++++++++++++++++++
+ 6 files changed, 130 insertions(+), 4 deletions(-)
+ create mode 100644 sdmclient/xiaomi_rgb_notifier.cpp
+ create mode 100644 sdmclient/xiaomi_rgb_notifier.h
+
+diff --git a/include/display_properties.h b/include/display_properties.h
+index 89f7327..a13701a 100644
+--- a/include/display_properties.h
++++ b/include/display_properties.h
+@@ -274,6 +274,7 @@
+ #define BUILTIN_MIRRORING                    DISPLAY_PROP("builtin_mirroring")
+ #define BUILTIN_PRESENTATION                 DISPLAY_PROP("builtin_presentation")
+ #define ENABLE_SELECTIVE_PANEL_DEAD          DISPLAY_PROP("selective_panel_dead")
++#define ENABLE_CWB_NOTIFY_SENSOR             DISPLAY_PROP("enable_cwb_notify_sensor")
+ 
+ // Enable AI Scaler
+ #define ENABLE_AI_SCALER_PROP                DISPLAY_PROP("enable_ai_scaler")
+diff --git a/sdm/libs/dal/hw_device_drm.cpp b/sdm/libs/dal/hw_device_drm.cpp
+index 0f5ad00..849e93f 100644
+--- a/sdm/libs/dal/hw_device_drm.cpp
++++ b/sdm/libs/dal/hw_device_drm.cpp
+@@ -939,15 +939,23 @@ DisplayError HWDeviceDRM::PopulateDisplayAttributes(uint32_t index) {
+   // Driver can expose list of dynamic pixel clocks, userspace needs to support dynamic change.
+   display_attributes_[index].clock_khz = mode.clock;
+ 
++  float panel_width_mm = FLOAT(mm_width);
++  float panel_height_mm = FLOAT(mm_height);
++
+   // If driver doesn't return panel width/height information, default to 320 dpi
+   if (INT(mm_width) <= 0 || INT(mm_height) <= 0) {
+-    mm_width  = UINT32(((FLOAT(mode.hdisplay) * 25.4f) / 320.0f) + 0.5f);
+-    mm_height = UINT32(((FLOAT(mode.vdisplay) * 25.4f) / 320.0f) + 0.5f);
++    panel_width_mm = UINT32(((FLOAT(mode.hdisplay) * 25.4f) / 320.0f) + 0.5f);
++    panel_height_mm = UINT32(((FLOAT(mode.vdisplay) * 25.4f) / 320.0f) + 0.5f);
+     DLOGW("Driver doesn't report panel physical width and height - defaulting to 320dpi");
++#ifdef PANEL_DIMENSIONS_IN_TENTH_MM
++  } else if (connector_info_.type == DRM_MODE_CONNECTOR_DSI) {
++    panel_width_mm /= 10.0f;
++    panel_height_mm /= 10.0f;
++#endif
+   }
+ 
+-  display_attributes_[index].x_dpi = (FLOAT(mode.hdisplay) * 25.4f) / FLOAT(mm_width);
+-  display_attributes_[index].y_dpi = (FLOAT(mode.vdisplay) * 25.4f) / FLOAT(mm_height);
++  display_attributes_[index].x_dpi = (FLOAT(mode.hdisplay) * 25.4f) / panel_width_mm;
++  display_attributes_[index].y_dpi = (FLOAT(mode.vdisplay) * 25.4f) / panel_height_mm;
+   SetTopology(topology, &display_attributes_[index].topology);
+   SetTopologySplit(display_attributes_[index].topology,
+                    &display_attributes_[index].topology_num_split);
+diff --git a/sdmclient/sdm_display_builtin.cpp b/sdmclient/sdm_display_builtin.cpp
+index 4a48ed8..cc58334 100644
+--- a/sdmclient/sdm_display_builtin.cpp
++++ b/sdmclient/sdm_display_builtin.cpp
+@@ -160,6 +160,14 @@ DisplayError SDMDisplayBuiltIn::Init() {
+     if (enable_poms_during_doze_) {
+       DLOGI("Enable POMS during Doze mode %" PRIu64, id_);
+     }
++
++#ifdef XIAOMI_RGB_NOTIFIER
++    value = 0;
++    SDMDebugHandler::Get()->GetProperty(ENABLE_CWB_NOTIFY_SENSOR, &value);
++    if (value == 1) {
++      rgb_notifier_ = XiaomiRGBNotifier::Create();
++    }
++#endif
+   }
+ 
+   SDMDebugHandler::Get()->GetProperty(ENABLE_PERF_HINT_LARGE_COMP_CYCLE,
+@@ -1585,6 +1593,12 @@ DisplayError SDMDisplayBuiltIn::CommitOrPrepare(
+     HandleLargeCompositionHint(!needs_hint);
+   }
+ 
++#ifdef XIAOMI_RGB_NOTIFIER
++  if (rgb_notifier_ && current_power_mode_ == SDMPowerMode::POWER_MODE_ON) {
++    rgb_notifier_->SendFrameUpdate(is_primary_);
++  }
++#endif
++
+   prepare_phase_ = false;
+ 
+   // Need a commit call to flush the dsi dynamic clock
+diff --git a/sdmclient/sdm_display_builtin.h b/sdmclient/sdm_display_builtin.h
+index 986bcd1..15074cd 100644
+--- a/sdmclient/sdm_display_builtin.h
++++ b/sdmclient/sdm_display_builtin.h
+@@ -41,6 +41,7 @@
+ 
+ #include "cpuhint.h"
+ #include "sdm_display.h"
++#include "xiaomi_rgb_notifier.h"
+ #include "sdm_layers.h"
+ #include "utils/constants.h"
+ #include "utils/sync_task.h"
+@@ -192,6 +193,9 @@ private:
+  bool enable_poms_during_doze_ = false;
+ 
+  bool is_primary_ = false;
++#ifdef XIAOMI_RGB_NOTIFIER
++  std::unique_ptr<XiaomiRGBNotifier> rgb_notifier_;
++#endif
+  bool disable_layer_stitch_ = true;
+  SDMLayer *stitch_target_ = nullptr;
+  SyncTask<LayerStitchTaskCode> layer_stitch_task_;
+diff --git a/sdmclient/xiaomi_rgb_notifier.cpp b/sdmclient/xiaomi_rgb_notifier.cpp
+new file mode 100644
+index 0000000..6818311
+--- /dev/null
++++ b/sdmclient/xiaomi_rgb_notifier.cpp
+@@ -0,0 +1,57 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifdef XIAOMI_RGB_NOTIFIER
++
++#include "xiaomi_rgb_notifier.h"
++
++#include <dlfcn.h>
++#include <utils/debug.h>
++
++#define __CLASS__ "XiaomiRGBNotifier"
++
++namespace sdm {
++
++namespace {
++
++constexpr const char *kLibrary = "libclient2slpi.notifier.so";
++constexpr const char *kConstructor = "_ZN17clientRGBNotifierC1Ev";
++constexpr const char *kSendFrameUpdate =
++    "_ZN17clientRGBNotifier22SendFrameUpdateSingnalEb";
++
++using ConstructorFn = void (*)(void *notifier);
++
++}  // namespace
++
++std::unique_ptr<XiaomiRGBNotifier> XiaomiRGBNotifier::Create() {
++  void *library = dlopen(kLibrary, RTLD_NOW);
++  if (!library) {
++    DLOGW("Failed to load %s: %s", kLibrary, dlerror());
++    return nullptr;
++  }
++
++  auto construct = reinterpret_cast<ConstructorFn>(dlsym(library, kConstructor));
++  auto send_frame_update =
++      reinterpret_cast<SendFrameUpdateFn>(dlsym(library, kSendFrameUpdate));
++  if (!construct || !send_frame_update) {
++    DLOGW("%s does not export the notifier symbols", kLibrary);
++    return nullptr;
++  }
++
++  void *storage = ::operator new(sizeof(android::RefBase));
++  construct(storage);
++  android::sp<android::RefBase> notifier =
++      static_cast<android::RefBase *>(storage);
++
++  return std::unique_ptr<XiaomiRGBNotifier>(
++      new XiaomiRGBNotifier(std::move(notifier), send_frame_update));
++}
++
++void XiaomiRGBNotifier::SendFrameUpdate(bool is_primary) {
++  send_frame_update_(notifier_.get(), is_primary);
++}
++
++}  // namespace sdm
++
++#endif  // XIAOMI_RGB_NOTIFIER
+diff --git a/sdmclient/xiaomi_rgb_notifier.h b/sdmclient/xiaomi_rgb_notifier.h
+new file mode 100644
+index 0000000..f01a143
+--- /dev/null
++++ b/sdmclient/xiaomi_rgb_notifier.h
+@@ -0,0 +1,42 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef __XIAOMI_RGB_NOTIFIER_H__
++#define __XIAOMI_RGB_NOTIFIER_H__
++
++#ifdef XIAOMI_RGB_NOTIFIER
++
++#include <utils/RefBase.h>
++#include <utils/StrongPointer.h>
++
++#include <memory>
++#include <utility>
++
++namespace sdm {
++
++// Runtime loader for Xiaomi's libclient2slpi.notifier.so used by the
++// under-display ambient light sensor to receive primary-display frame updates.
++class XiaomiRGBNotifier {
++ public:
++  static std::unique_ptr<XiaomiRGBNotifier> Create();
++
++  void SendFrameUpdate(bool is_primary);
++
++ private:
++  using SendFrameUpdateFn = void (*)(void *notifier, bool is_primary);
++
++  XiaomiRGBNotifier(android::sp<android::RefBase> notifier,
++                    SendFrameUpdateFn send_frame_update)
++      : notifier_(std::move(notifier)),
++        send_frame_update_(send_frame_update) {}
++
++  android::sp<android::RefBase> notifier_;
++  SendFrameUpdateFn send_frame_update_;
++};
++
++}  // namespace sdm
++
++#endif  // XIAOMI_RGB_NOTIFIER
++
++#endif  // __XIAOMI_RGB_NOTIFIER_H__

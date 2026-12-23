@@ -1,0 +1,268 @@
+From 0f8efd26cdd650c4d0daf9e5e6ea2de0937e2cdb Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 15:07:38 +0800
+Subject: [PATCH 2/3] Settings: Support HAL-owned camera preview for face
+ enrollment
+
+Honor config_face_enroll_hal_owns_camera, face_preview_width, and
+face_preview_height so HALs like Xiaomi mifaced that own the front
+camera receive a SurfaceView buffer instead of colliding with Camera2.
+---
+ res/layout/face_enroll_enrolling.xml          |  7 ++
+ res/values/config.xml                         |  5 ++
+ .../biometrics/face/FaceEnrollEnrolling.java  | 17 +++-
+ .../face/FaceEnrollPreviewFragment.java       | 81 +++++++++++++++++++
+ .../biometrics/face/FaceEnrollSidecar.java    | 11 ++-
+ 5 files changed, 118 insertions(+), 3 deletions(-)
+
+diff --git a/res/layout/face_enroll_enrolling.xml b/res/layout/face_enroll_enrolling.xml
+index 7e1863b..2ded961 100644
+--- a/res/layout/face_enroll_enrolling.xml
++++ b/res/layout/face_enroll_enrolling.xml
+@@ -48,6 +48,13 @@
+                     android:layout_height="wrap_content"
+                     android:contentDescription="@null" />
+ 
++                <SurfaceView
++                    android:id="@+id/surface_view"
++                    android:layout_width="wrap_content"
++                    android:layout_height="wrap_content"
++                    android:visibility="gone"
++                    android:contentDescription="@null" />
++
+                 <ImageView
+                     android:id="@+id/circle_view"
+                     android:layout_width="match_parent"
+diff --git a/res/values/config.xml b/res/values/config.xml
+index 47d175a..5f5270c 100644
+--- a/res/values/config.xml
++++ b/res/values/config.xml
+@@ -1105,4 +1105,9 @@
+ 
+     <!-- TODO(b/496286136): Whether to force showing the icon on the locale picker screen. -->
+     <bool name="config_force_showing_icon_on_locale_picker_screen">false</bool>
++
++    <!-- Whether the face HAL opens the front camera itself and renders into a SurfaceView. -->
++    <bool name="config_face_enroll_hal_owns_camera">false</bool>
++    <integer name="face_preview_width">1080</integer>
++    <integer name="face_preview_height">1080</integer>
+ </resources>
+diff --git a/src/com/android/settings/biometrics/face/FaceEnrollEnrolling.java b/src/com/android/settings/biometrics/face/FaceEnrollEnrolling.java
+index d520cd6..e8e5ad1 100644
+--- a/src/com/android/settings/biometrics/face/FaceEnrollEnrolling.java
++++ b/src/com/android/settings/biometrics/face/FaceEnrollEnrolling.java
+@@ -142,9 +142,16 @@ public class FaceEnrollEnrolling extends BiometricsEnrollEnrolling {
+         return false;
+     }
+ 
++    @Override
++    public void onEnterAnimationComplete() {
++        super.onEnterAnimationComplete();
++        if (mPreviewFragment != null) {
++            mPreviewFragment.revealSurface();
++        }
++    }
++
+     @Override
+     protected void startEnrollmentInternal() {
+-        super.startEnrollmentInternal();
+         mPreviewFragment = (FaceEnrollPreviewFragment) getSupportFragmentManager()
+                 .findFragmentByTag(TAG_FACE_PREVIEW);
+         if (mPreviewFragment == null) {
+@@ -153,6 +160,11 @@ public class FaceEnrollEnrolling extends BiometricsEnrollEnrolling {
+                     .commitAllowingStateLoss();
+         }
+         mPreviewFragment.setListener(mListener);
++        if (getResources().getBoolean(R.bool.config_face_enroll_hal_owns_camera)) {
++            mPreviewFragment.setSurfaceReadyListener(super::startEnrollmentInternal);
++        } else {
++            super.startEnrollmentInternal();
++        }
+     }
+ 
+     @Override
+@@ -167,7 +179,8 @@ public class FaceEnrollEnrolling extends BiometricsEnrollEnrolling {
+             disabledFeatures[i] = mDisabledFeatures.get(i);
+         }
+ 
+-        return new FaceEnrollSidecar(disabledFeatures, getIntent());
++        return new FaceEnrollSidecar(disabledFeatures, getIntent(),
++                mPreviewFragment != null ? mPreviewFragment.getPreviewSurface() : null);
+     }
+ 
+     @Override
+diff --git a/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java b/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
+index 853ca7c..fe802fd 100644
+--- a/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
++++ b/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
+@@ -18,6 +18,7 @@ package com.android.settings.biometrics.face;
+ 
+ import android.app.settings.SettingsEnums;
+ import android.content.Context;
++import android.content.pm.ActivityInfo;
+ import android.graphics.Matrix;
+ import android.graphics.SurfaceTexture;
+ import android.hardware.camera2.CameraAccessException;
+@@ -34,6 +35,8 @@ import android.util.Log;
+ import android.util.Size;
+ import android.util.TypedValue;
+ import android.view.Surface;
++import android.view.SurfaceHolder;
++import android.view.SurfaceView;
+ import android.view.TextureView;
+ import android.view.View;
+ import android.widget.ImageView;
+@@ -64,7 +67,31 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+     private CameraCaptureSession mCaptureSession;
+     private CaptureRequest mPreviewRequest;
+     private Size mPreviewSize;
++    private static final long PREVIEW_REVEAL_FALLBACK_MS = 600;
++
+     private ParticleCollection.Listener mListener;
++    private boolean mHalOwnsCamera;
++    private Surface mPreviewSurface;
++    private SurfaceView mSurfaceView;
++    private Runnable mSurfaceReadyListener;
++    private boolean mPreviewRevealed;
++
++    private final SurfaceHolder.Callback mSurfaceHolderCallback = new SurfaceHolder.Callback() {
++        @Override
++        public void surfaceCreated(SurfaceHolder holder) {
++            mPreviewSurface = holder.getSurface();
++            notifySurfaceReady();
++        }
++
++        @Override
++        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
++        }
++
++        @Override
++        public void surfaceDestroyed(SurfaceHolder holder) {
++            mPreviewSurface = null;
++        }
++    };
+ 
+     // View used to contain the circular cutout and enrollment animation drawable
+     private ImageView mCircleView;
+@@ -187,7 +214,9 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
++        mHalOwnsCamera = getResources().getBoolean(R.bool.config_face_enroll_hal_owns_camera);
+         mTextureView = getActivity().findViewById(R.id.texture_view);
++        mSurfaceView = getActivity().findViewById(R.id.surface_view);
+         mCircleView = getActivity().findViewById(R.id.circle_view);
+ 
+         // Must disable hardware acceleration for this view, otherwise transparency breaks
+@@ -196,13 +225,60 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+         mAnimationDrawable = new FaceEnrollAnimationDrawable(getContext(), mAnimationListener);
+         mCircleView.setImageDrawable(mAnimationDrawable);
+ 
++        if (mHalOwnsCamera && mSurfaceView != null) {
++            getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
++            mTextureView.setVisibility(View.GONE);
++            mSurfaceView.postDelayed(this::revealSurface, PREVIEW_REVEAL_FALLBACK_MS);
++            mSurfaceView.getHolder().setFixedSize(
++                    getResources().getInteger(R.integer.face_preview_width),
++                    getResources().getInteger(R.integer.face_preview_height));
++            return;
++        }
++
+         mCameraManager = (CameraManager) getContext().getSystemService(Context.CAMERA_SERVICE);
+     }
+ 
++    public void revealSurface() {
++        if (!mHalOwnsCamera || mSurfaceView == null || mPreviewRevealed) {
++            return;
++        }
++        mPreviewRevealed = true;
++        mSurfaceView.setVisibility(View.VISIBLE);
++    }
++
++    public void setSurfaceReadyListener(Runnable listener) {
++        mSurfaceReadyListener = listener;
++        if (mPreviewSurface != null && mPreviewSurface.isValid()) {
++            notifySurfaceReady();
++        }
++    }
++
++    public Surface getPreviewSurface() {
++        return mPreviewSurface;
++    }
++
++    private void notifySurfaceReady() {
++        if (mSurfaceReadyListener != null && mPreviewSurface != null && mPreviewSurface.isValid()) {
++            Runnable listener = mSurfaceReadyListener;
++            mSurfaceReadyListener = null;
++            listener.run();
++        }
++    }
++
+     @Override
+     public void onResume() {
+         super.onResume();
+ 
++        if (mHalOwnsCamera && mSurfaceView != null) {
++            final SurfaceHolder holder = mSurfaceView.getHolder();
++            holder.addCallback(mSurfaceHolderCallback);
++            if (holder.getSurface() != null && holder.getSurface().isValid()) {
++                mPreviewSurface = holder.getSurface();
++                notifySurfaceReady();
++            }
++            return;
++        }
++
+         // When the screen is turned off and turned back on, the SurfaceTexture is already
+         // available, and "onSurfaceTextureAvailable" will not be called. In that case, we can open
+         // a camera and start preview from here (otherwise, we wait until the surface is ready in
+@@ -217,6 +293,11 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+     @Override
+     public void onPause() {
+         super.onPause();
++        if (mHalOwnsCamera && mSurfaceView != null) {
++            mSurfaceView.getHolder().removeCallback(mSurfaceHolderCallback);
++            mPreviewSurface = null;
++            return;
++        }
+         closeCamera();
+     }
+ 
+diff --git a/src/com/android/settings/biometrics/face/FaceEnrollSidecar.java b/src/com/android/settings/biometrics/face/FaceEnrollSidecar.java
+index b7ba1b5..fe66b35 100644
+--- a/src/com/android/settings/biometrics/face/FaceEnrollSidecar.java
++++ b/src/com/android/settings/biometrics/face/FaceEnrollSidecar.java
+@@ -20,6 +20,7 @@ import android.app.Activity;
+ import android.app.settings.SettingsEnums;
+ import android.content.Intent;
+ import android.hardware.face.FaceManager;
++import android.view.Surface;
+ 
+ import com.android.settings.biometrics.BiometricEnrollSidecar;
+ 
+@@ -36,9 +37,16 @@ public class FaceEnrollSidecar extends BiometricEnrollSidecar {
+ 
+     private Intent mIntent;
+ 
++    private final Surface mPreviewSurface;
++
+     public FaceEnrollSidecar(int[] disabledFeatures, Intent intent) {
++        this(disabledFeatures, intent, null);
++    }
++
++    public FaceEnrollSidecar(int[] disabledFeatures, Intent intent, Surface previewSurface) {
+         mDisabledFeatures = Arrays.copyOf(disabledFeatures, disabledFeatures.length);
+         mIntent = intent;
++        mPreviewSurface = previewSurface;
+     }
+ 
+     @Override
+@@ -51,7 +59,8 @@ public class FaceEnrollSidecar extends BiometricEnrollSidecar {
+     public void startEnrollment() {
+         super.startEnrollment();
+         mFaceUpdater.enroll(mUserId, mToken, mEnrollmentCancel,
+-                mEnrollmentCallback, mDisabledFeatures, mIntent);
++                mEnrollmentCallback, mDisabledFeatures, mPreviewSurface,
++                false /* debugConsent */, mIntent);
+     }
+ 
+     private FaceManager.EnrollmentCallback mEnrollmentCallback

@@ -1,0 +1,23 @@
+From: dada-aosp <dada-aosp@users.noreply.github.com>
+Subject: [PATCH] securemsm-kernel: gate test DLKMs on ENABLE_SECUREMSM_DLKM
+
+diff --git a/Android.mk b/Android.mk
+index 4806e5b..afe8172 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -54,6 +54,7 @@ ifeq ($(ENABLE_HYP),true)
+ endif #ENABLE_HYP
+ 
+ # TEST Drivers (si_core_test, seccam_driver, hdcp_test, tornado_mod)
++ifeq ($(ENABLE_SECUREMSM_DLKM), true)
+ ifneq ($(TARGET_USES_QMAA), true)
+     ENABLE_SST_INVOKE_TEST := true
+     ENABLE_HDCP_TEST := true
+@@ -66,6 +67,7 @@ ifneq ($(TARGET_USES_QMAA), true)
+         ENABLE_SECCAM_TEST := true
+     endif
+ endif
++endif
+ 
+ ifeq ($(TARGET_USES_QMAA_OVERRIDE_SST_CLIENTS), true)
+     ENABLE_SST_INVOKE_TEST := true

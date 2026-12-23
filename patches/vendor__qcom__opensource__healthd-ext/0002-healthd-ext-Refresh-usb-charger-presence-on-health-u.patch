@@ -1,0 +1,39 @@
+From 1819001222c61626f00e7e07027dda60159303b5 Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 15:06:45 +0800
+Subject: [PATCH] healthd-ext: Refresh usb charger presence on health updates
+
+On Xiaomi SM8750 (mca_business_charger), /sys/class/power_supply/usb/type
+is still Unknown when BatteryMonitor::init() runs at early boot, so usb is
+never added to mChargerNames. Re-probing usb via UpdateChargerPresence()
+on Health::update() fixes USB/USB-PD online detection.
+---
+ aidl/main.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/aidl/main.cpp b/aidl/main.cpp
+index 2379180..1f6b2e6 100644
+--- a/aidl/main.cpp
++++ b/aidl/main.cpp
+@@ -167,6 +167,18 @@ class QtiHealth : public Health {
+     QtiHealth(std::string_view instance_name, std::unique_ptr<struct healthd_config>&& config)
+         : Health(instance_name, std::move(config)) {}
+ 
++    void OnInit(HalHealthLoop* hal_health_loop, struct healthd_config* config) override {
++        Health::OnInit(hal_health_loop, config);
++        UpdateChargerPresence("usb");
++    }
++
++    ndk::ScopedAStatus update() override {
++        // Xiaomi mca_business_charger populates /sys/class/power_supply/usb/type after
++        // early Health HAL init; re-probe usb presence on every power_supply update.
++        UpdateChargerPresence("usb");
++        return Health::update();
++    }
++
+     ndk::ScopedAStatus getBatteryHealthData(BatteryHealthData* out) override {
+         auto status = Health::getBatteryHealthData(out);
+         BatteryStatus chargeStatus = BatteryStatus::UNKNOWN;
+-- 
+2.53.0
+

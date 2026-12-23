@@ -1,0 +1,22 @@
+From 2af432d5380a5e127f2c211a0320d7245a8265ec Mon Sep 17 00:00:00 2001
+From: dada-aosp <dada-aosp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:05:44 +0800
+Subject: [PATCH 2/4] sdm: compare display mode names with strncmp for C++20
+
+---
+ sdm/libs/core/color_manager.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sdm/libs/core/color_manager.cpp b/sdm/libs/core/color_manager.cpp
+index 5c88202..6cb7cd2 100644
+--- a/sdm/libs/core/color_manager.cpp
++++ b/sdm/libs/core/color_manager.cpp
+@@ -1570,7 +1570,7 @@ bool DPUColorManager::CompareSDEDisplayModes(vector<SDEDisplayMode>& mode) {
+ 
+   for (int i = 1; i < mode.size(); i++) {
+     if ((mode[0].id != mode[i].id) && (mode[0].type != mode[i].type) &&
+-          (mode[0].name != mode[i].name))
++          (strncmp(mode[0].name, mode[i].name, sizeof(mode[0].name)) != 0))
+       is_same_mode = false;
+   }
+ 

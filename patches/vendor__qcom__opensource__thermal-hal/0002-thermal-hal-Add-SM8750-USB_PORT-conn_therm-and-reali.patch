@@ -1,0 +1,55 @@
+From 27d7f8b8929cd79db3cd6015340690adb8d3b03f Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 15:06:45 +0800
+Subject: [PATCH] thermal-hal: Add SM8750 USB_PORT conn_therm and realistic
+ battery thresholds
+
+Expose conn_therm as TemperatureType::USB_PORT for USB-C overheat protection
+and align battery thresholds with Xiaomi 15 Li-ion shutdown temperature (58C).
+---
+ thermalConfig.cpp | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/thermalConfig.cpp b/thermalConfig.cpp
+index 3f410d1..805957a 100644
+--- a/thermalConfig.cpp
++++ b/thermalConfig.cpp
+@@ -1174,8 +1174,12 @@ namespace thermal {
+ 		{ "battery" },
+ 		"battery",
+ 		{
+-		[SEVERE] = 80000,
+-		[SHUTDOWN] = 90000,
++		[LIGHT] = 42000,
++		[MODERATE] = 45000,
++		[SEVERE] = 50000,
++		[CRITICAL] = 54000,
++		[EMERGENCY] = 56000,
++		[SHUTDOWN] = 58000,
+ 		},
+ 		true,
+ 		true,
+@@ -1792,6 +1796,20 @@ namespace thermal {
+ 			},
+ 			true,
+ 		},
++		{
++			TemperatureType::USB_PORT,
++			{ "conn_therm" },
++			"usb_port",
++			{
++			[LIGHT] = 48000,
++			[MODERATE] = 52000,
++			[SEVERE] = 57000,
++			[CRITICAL] = 62000,
++			[EMERGENCY] = 67000,
++			[SHUTDOWN] = 75000,
++			},
++			true,
++		},
+ 	};
+ 
+ 	std::vector<std::string> cpu_sensors_parrot =
+-- 
+2.53.0
+

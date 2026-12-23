@@ -1,0 +1,16 @@
+From: dada-aosp <dada-aosp@users.noreply.github.com>
+Subject: [PATCH] primary-hal: honor AUDIO_USE_STUB_HAL in top-level Android.mk
+
+diff --git a/Android.mk b/Android.mk
+index a8b2a05..b21618f 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -1,6 +1,5 @@
+-
++ifneq ($(AUDIO_USE_STUB_HAL), true)
+ MY_LOCAL_PATH := $(call my-dir)
+ 
+ include $(MY_LOCAL_PATH)/hal/Android.mk
+-
+-
++endif

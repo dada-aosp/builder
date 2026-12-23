@@ -1,0 +1,29 @@
+From 85b77d1b9518a9d200a92c35722110ba3dacb1ab Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 15:06:45 +0800
+Subject: [PATCH] usb: Preserve preconfigured vendor.usb.product_string
+
+Do not overwrite device-configured vendor.usb.product_string (e.g. Xiaomi 15)
+with the generic Qualcomm reference board string.
+---
+ etc/init.qcom.usb.sh | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/etc/init.qcom.usb.sh b/etc/init.qcom.usb.sh
+index 3a7a11e..c7a90cc 100644
+--- a/etc/init.qcom.usb.sh
++++ b/etc/init.qcom.usb.sh
+@@ -171,7 +171,9 @@ if [ -d /config/usb_gadget ]; then
+ 		msm_serial_hex=`printf _SN:%08X $msm_serial`
+ 	fi
+ 
+-	setprop vendor.usb.product_string "$machine_type-$soc_hwplatform$msm_chipid_hex$msm_serial_hex"
++	if [ -z "$(getprop vendor.usb.product_string)" ]; then
++		setprop vendor.usb.product_string "$machine_type-$soc_hwplatform$msm_chipid_hex$msm_serial_hex"
++	fi
+ 
+ 	# ADB requires valid iSerialNumber; if ro.serialno is missing, use dummy
+ 	serialnumber=`cat /config/usb_gadget/g1/strings/0x409/serialnumber 2> /dev/null`
+-- 
+2.53.0
+

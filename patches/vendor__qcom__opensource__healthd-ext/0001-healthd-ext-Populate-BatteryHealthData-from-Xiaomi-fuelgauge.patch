@@ -1,0 +1,214 @@
+From f41808c20190a259fb0945b21709dae3817b7b19 Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 00:00:00 +0800
+Subject: [PATCH] healthd-ext: Populate BatteryHealthData from Xiaomi fuelgauge
+ and cached SOH
+
+---
+ aidl/main.cpp | 178 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 176 insertions(+), 2 deletions(-)
+
+diff --git a/aidl/main.cpp b/aidl/main.cpp
+index 9f2f8ac..2379180 100644
+--- a/aidl/main.cpp
++++ b/aidl/main.cpp
+@@ -5,15 +5,189 @@
+ 
+ #define LOG_TAG "android.hardware.health-service.qti"
+ 
++#include <android-base/file.h>
+ #include <android-base/logging.h>
++#include <android-base/parseint.h>
++#include <android-base/strings.h>
+ #include <android/binder_interface_utils.h>
++#include <cutils/klog.h>
+ #include <health/utils.h>
+ #include <health-impl/ChargerUtils.h>
+ #include <health-impl/Health.h>
+-#include <cutils/klog.h>
++#include <cstdlib>
++#include <ctime>
++#include <mutex>
++#include <optional>
+ 
++using aidl::android::hardware::health::BatteryHealthData;
++using aidl::android::hardware::health::BatteryPartStatus;
++using aidl::android::hardware::health::BatteryStatus;
+ using aidl::android::hardware::health::HalHealthLoop;
+ using aidl::android::hardware::health::Health;
++using aidl::android::hardware::health::HealthInfo;
++
++namespace {
++
++bool ReadTrimmedSysfs(const char* path, std::string* out) {
++    std::string raw;
++    if (!android::base::ReadFileToString(path, &raw)) {
++        return false;
++    }
++    *out = android::base::Trim(raw);
++    return !out->empty();
++}
++
++bool ParseYyyymmddToEpochSeconds(const std::string& raw, int64_t* out_seconds) {
++    if (raw.size() != 8) return false;
++    for (char c : raw) {
++        if (c < '0' || c > '9') return false;
++    }
++    int year = std::atoi(raw.substr(0, 4).c_str());
++    int month = std::atoi(raw.substr(4, 2).c_str());
++    int day = std::atoi(raw.substr(6, 2).c_str());
++    if (year < 2015 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31) {
++        return false;
++    }
++    struct tm t = {};
++    t.tm_year = year - 1900;
++    t.tm_mon = month - 1;
++    t.tm_mday = day;
++    time_t epoch = timegm(&t);
++    if (epoch <= 0) return false;
++    struct tm check = {};
++    if (gmtime_r(&epoch, &check) == nullptr || check.tm_year != year - 1900 ||
++        check.tm_mon != month - 1 || check.tm_mday != day) {
++        return false;
++    }
++    *out_seconds = static_cast<int64_t>(epoch);
++    return true;
++}
++
++struct CachedXiaomiBatteryInfo {
++    std::mutex mutex;
++    int64_t manufacturingDateSeconds = 0;
++    bool manufacturingDateUnavailable = false;
++    int64_t firstUsageSeconds = 0;
++    bool firstUsageDateUnavailable = false;
++    std::optional<std::string> serialNumber;
++    std::optional<std::string> manufacturer;
++    BatteryPartStatus partStatus = BatteryPartStatus::UNSUPPORTED;
++};
++
++CachedXiaomiBatteryInfo& GetXiaomiBatteryCache() {
++    static CachedXiaomiBatteryInfo cache;
++    return cache;
++}
++
++void PopulateXiaomiBatteryHealthData(BatteryHealthData* out, bool allowSoh) {
++    if (out == nullptr) return;
++    std::string val;
++
++    if (allowSoh && out->batteryStateOfHealth <= 0) {
++        if (ReadTrimmedSysfs("/sys/class/qcom-battery/soh", &val) ||
++            ReadTrimmedSysfs("/sys/class/xm_power/fg_master/soh", &val)) {
++            int soh = 0;
++            if (android::base::ParseInt(val, &soh, 1, 100)) {
++                out->batteryStateOfHealth = soh;
++            }
++        }
++    }
++
++    auto& cache = GetXiaomiBatteryCache();
++    std::lock_guard<std::mutex> lock(cache.mutex);
++
++    if (out->batteryManufacturingDateSeconds <= 0) {
++        if (cache.manufacturingDateSeconds <= 0 && !cache.manufacturingDateUnavailable &&
++            ReadTrimmedSysfs("/sys/class/xm_power/fuelgauge/strategy_fg/manufacturing_date",
++                             &val)) {
++            int64_t epoch = 0;
++            if (ParseYyyymmddToEpochSeconds(val, &epoch)) {
++                cache.manufacturingDateSeconds = epoch;
++            } else if (val == "00000000") {
++                cache.manufacturingDateUnavailable = true;
++            }
++        }
++        if (cache.manufacturingDateSeconds > 0) {
++            out->batteryManufacturingDateSeconds = cache.manufacturingDateSeconds;
++        }
++    }
++
++    if (out->batteryFirstUsageSeconds <= 0) {
++        if (cache.firstUsageSeconds <= 0 && !cache.firstUsageDateUnavailable &&
++            ReadTrimmedSysfs("/sys/class/xm_power/fg_master/first_usage_date", &val)) {
++            int64_t epoch = 0;
++            if (ParseYyyymmddToEpochSeconds(val, &epoch)) {
++                cache.firstUsageSeconds = epoch;
++            } else if (val == "00000000") {
++                cache.firstUsageDateUnavailable = true;
++            }
++        }
++        if (cache.firstUsageSeconds > 0) {
++            out->batteryFirstUsageSeconds = cache.firstUsageSeconds;
++        }
++    }
++
++    if (!out->batterySerialNumber.has_value() || out->batterySerialNumber->size() < 6) {
++        if (!cache.serialNumber.has_value() &&
++            ReadTrimmedSysfs("/sys/class/xm_power/fg_master/batt_sn", &val) && val.size() >= 6) {
++            cache.serialNumber = val;
++        }
++        if (cache.serialNumber.has_value()) {
++            out->batterySerialNumber = cache.serialNumber;
++        }
++    }
++
++    if (!out->batteryManufacturer.has_value() || out->batteryManufacturer->size() < 2) {
++        if (!cache.manufacturer.has_value() &&
++            ReadTrimmedSysfs("/sys/class/xm_power/fg_master/cell_vendor", &val) &&
++            val.size() >= 2) {
++            cache.manufacturer = val;
++        }
++        if (cache.manufacturer.has_value()) {
++            out->batteryManufacturer = cache.manufacturer;
++        }
++    }
++
++    if (out->batteryPartStatus == BatteryPartStatus::UNSUPPORTED) {
++        if (cache.partStatus == BatteryPartStatus::ORIGINAL) {
++            out->batteryPartStatus = BatteryPartStatus::ORIGINAL;
++        } else if (ReadTrimmedSysfs("/sys/class/xm_power/fuelgauge/strategy_fg/authentic", &val)) {
++            if (val == "1") {
++                cache.partStatus = BatteryPartStatus::ORIGINAL;
++                out->batteryPartStatus = BatteryPartStatus::ORIGINAL;
++            } else if (val == "0") {
++                out->batteryPartStatus = BatteryPartStatus::REPLACED;
++            }
++        }
++    }
++}
++
++class QtiHealth : public Health {
++  public:
++    QtiHealth(std::string_view instance_name, std::unique_ptr<struct healthd_config>&& config)
++        : Health(instance_name, std::move(config)) {}
++
++    ndk::ScopedAStatus getBatteryHealthData(BatteryHealthData* out) override {
++        auto status = Health::getBatteryHealthData(out);
++        BatteryStatus chargeStatus = BatteryStatus::UNKNOWN;
++        const bool allowSoh =
++                getChargeStatus(&chargeStatus).isOk() && chargeStatus != BatteryStatus::UNKNOWN;
++        PopulateXiaomiBatteryHealthData(out, allowSoh);
++        return status;
++    }
++
++  protected:
++    void UpdateHealthInfo(HealthInfo* health_info) override {
++        Health::UpdateHealthInfo(health_info);
++        if (!health_info->batteryHealthData.has_value()) {
++            health_info->batteryHealthData.emplace();
++        }
++        const bool allowSoh = health_info->batteryStatus != BatteryStatus::UNKNOWN;
++        PopulateXiaomiBatteryHealthData(&health_info->batteryHealthData.value(), allowSoh);
++    }
++};
++
++}  // namespace
+ 
+ #if !CHARGER_FORCE_NO_UI
+ using aidl::android::hardware::health::charger::ChargerCallback;
+@@ -80,7 +254,7 @@ int main(int argc, char** argv) {
+     auto config = std::make_unique<healthd_config>();
+     ::android::hardware::health::InitHealthdConfig(config.get());
+     qti_healthd_board_init(config.get());
+-    auto binder = ndk::SharedRefBase::make<Health>(gInstanceName, std::move(config));
++    auto binder = ndk::SharedRefBase::make<QtiHealth>(gInstanceName, std::move(config));
+ 
+     if (argc >= 2 && argv[1] == gChargerArg) {
+ #if !CHARGER_FORCE_NO_UI

@@ -1,0 +1,2149 @@
+From f49e05a50701b6aa77eb843b9f8e07b6ef75f502 Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 10:05:39 +0800
+Subject: [PATCH 1/2] vibrator: Support effect stream, atomic FIFO composition,
+ floor scaling, and worker hardening
+
+---
+ aidl/Android.bp                              |   19 +-
+ aidl/Vibrator.cpp                            |   67 +-
+ aidl/VibratorCL/Android.bp                   |   28 +-
+ aidl/VibratorOL/Android.bp                   |   13 +-
+ aidl/VibratorOL/Vibrator.cpp                 | 1016 ++++++++++++------
+ aidl/VibratorOL/Vibrator.h                   |   60 +-
+ aidl/VibratorOL/VibratorOffload.cpp          |   16 +-
+ aidl/VibratorSelector/VibratorSelector.cpp   |   41 +-
+ aidl/service.cpp                             |    6 +
+ aidl/vendor.qti.hardware.vibrator.service.rc |    5 +-
+ effect/Android.bp                            |    8 +-
+ effect/effect.cpp                            |   10 +-
+ excluded-input-devices.xml                   |    9 +
+ 13 files changed, 911 insertions(+), 387 deletions(-)
+
+diff --git a/aidl/Android.bp b/aidl/Android.bp
+index 35f4be0..e05ee96 100644
+--- a/aidl/Android.bp
++++ b/aidl/Android.bp
+@@ -4,7 +4,10 @@ Common_CFlags += ["-Werror"]
+ cc_library_shared {
+     name: "vendor.qti.hardware.vibrator.impl",
+     vendor: true,
+-    cflags: Common_CFlags,
++    cflags: Common_CFlags + select(soong_config_variable("qti_vibrator", "use_libpalclient"), {
++        true: ["-DUSE_LIBPALCLIENT"],
++        default: [],
++    }),
+     srcs: [
+         "Vibrator.cpp",
+     ],
+@@ -12,14 +15,14 @@ cc_library_shared {
+         "libcutils",
+         "libutils",
+         "liblog",
+-        "libqtivibratoreffect",
+-        "libsoc_helper",
+         "libbinder_ndk",
+         "android.hardware.vibrator-V2-ndk",
+         "vendor.qti.hardware.vibratorOL.impl",
+-        "vendor.qti.hardware.vibratorCL.impl",
+         "vendor.qti.hardware.vibratorSel.impl",
+-    ],
++    ] + select(soong_config_variable("qti_vibrator", "use_libpalclient"), {
++        true: ["vendor.qti.hardware.vibratorCL.impl"],
++        default: [],
++    }),
+     export_include_dirs: ["include"],
+     include_dirs: [
+         "external/expat/lib",
+@@ -48,12 +51,6 @@ cc_binary {
+     ],
+ }
+ 
+-prebuilt_etc {
+-    name: "HapticsPolicy.xml",
+-    vendor: true,
+-    src: "HapticsPolicy.xml",
+-}
+-
+ cc_fuzz {
+     name: "vendor.qti.hardware.vibrator-service.aidl_fuzzer",
+     vendor: true,
+diff --git a/aidl/Vibrator.cpp b/aidl/Vibrator.cpp
+index 7bdf56c..83a54c2 100644
+--- a/aidl/Vibrator.cpp
++++ b/aidl/Vibrator.cpp
+@@ -26,9 +26,9 @@
+  * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  *
+- * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
+- * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+- * SPDX-License-Identifier: BSD-3-Clause-Clear
++* Changes from Qualcomm Technologies, Inc. are provided under the following license:
++* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++* SPDX-License-Identifier: BSD-3-Clause-Clear
+  */
+ 
+ #define LOG_TAG "vendor.qti.vibrator"
+@@ -40,7 +40,9 @@
+ 
+ #include "Vibrator.h"
+ #include "VibratorOL/Vibrator.h"
++#ifdef USE_LIBPALCLIENT
+ #include "VibratorCL/Vibrator.h"
++#endif
+ #include "VibratorSelector/VibratorSelector.h"
+ 
+ namespace aidl {
+@@ -51,7 +53,9 @@ namespace vibrator {
+ class Vibrator::VibratorPrivate {
+ private:
+     VibratorOL mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+     VibratorCL mVibratorCL;
++#endif
+     IVibrator* mSelectedVibrator;
+     std::mutex VibratorSelectionLock;
+     bool mSupportCL;
+@@ -72,6 +76,7 @@ public:
+     }
+ 
+     ndk::ScopedAStatus getCapabilities(int32_t* _aidl_return) {
++#ifdef USE_LIBPALCLIENT
+         int32_t capabilities;
+ 
+         /* Merge the capabilities of both mVibratorOL and mVibratorCL */
+@@ -80,6 +85,9 @@ public:
+             mVibratorCL.getCapabilities(&capabilities);
+             *_aidl_return |= capabilities;
+         }
++#else
++        mVibratorOL.getCapabilities(_aidl_return);
++#endif
+ 
+         return ndk::ScopedAStatus::ok();
+     }
+@@ -90,8 +98,12 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForOnApi(timeoutMs) == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++        else
++            mVibratorCL.CheckAndCloseActiveCLHaptics();
++#endif
+ 
+         status = mSelectedVibrator->on(timeoutMs, callback);
+         VibratorSelectionLock.unlock();
+@@ -118,8 +130,12 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForPerformApi(effect_id) == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++        else
++            mVibratorCL.CheckAndCloseActiveCLHaptics();
++#endif
+ 
+         status = mSelectedVibrator->perform(effect, es, callback, _aidl_return);
+         VibratorSelectionLock.unlock();
+@@ -128,6 +144,7 @@ public:
+     }
+ 
+     ndk::ScopedAStatus getSupportedEffects(std::vector<Effect>* _aidl_return) {
++#ifdef USE_LIBPALCLIENT
+         std::vector<Effect> effectsCL;
+ 
+         /* Merge the effects being supported by both mVibratorOL and mVibratorCL */
+@@ -139,19 +156,29 @@ public:
+                     _aidl_return->insert(_aidl_return->end(), effectsCL[i]);
+             }
+         }
++#else
++        mVibratorOL.getSupportedEffects(_aidl_return);
++#endif
+ 
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus setAmplitude(float amplitude) {
+-        /* Set amplitude should be only called after On() vibration is enabled so use existing mSelectedVibrator */
++#ifdef USE_LIBPALCLIENT
++        /*
++         * If setAmplitude() is getting called before on() function is called, there is no info
++         * to tell if the setAmplitude() is for VibratorOL or VibratorCL, hence call them both.
++         */
+         ndk::ScopedAStatus status;
+ 
+-        VibratorSelectionLock.lock();
+-        status = mSelectedVibrator->setAmplitude(amplitude);
+-        VibratorSelectionLock.unlock();
++        if (mSupportCL) {
++            status = mVibratorCL.setAmplitude(amplitude);
++            if (!status.isOk())
++                return status;
++        }
++#endif
+ 
+-        return status;
++        return mVibratorOL.setAmplitude(amplitude);
+     }
+ 
+     ndk::ScopedAStatus setExternalControl(bool enabled) {
+@@ -159,8 +186,10 @@ public:
+ 
+         VibratorSelectionLock.lock();
+ 
++#ifdef USE_LIBPALCLIENT
+         if (mSupportCL)
+             mVibratorCL.setExternalControl(enabled);
++#endif
+ 
+         status = mVibratorOL.setExternalControl(enabled);
+ 
+@@ -175,8 +204,10 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForComposeApi() == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++#endif
+ 
+         status = mSelectedVibrator->getCompositionDelayMax(maxDelayMs);
+         VibratorSelectionLock.unlock();
+@@ -190,8 +221,10 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForComposeApi() == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++#endif
+ 
+         status = mSelectedVibrator->getCompositionSizeMax(maxSize);
+         VibratorSelectionLock.unlock();
+@@ -205,8 +238,10 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForComposeApi() == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++#endif
+ 
+         status = mSelectedVibrator->getSupportedPrimitives(supported);
+         VibratorSelectionLock.unlock();
+@@ -220,8 +255,10 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForComposeApi() == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++#endif
+ 
+         status = mSelectedVibrator->getPrimitiveDuration(primitive, durationMs);
+         VibratorSelectionLock.unlock();
+@@ -236,13 +273,21 @@ public:
+         VibratorSelectionLock.lock();
+ 
+         mSelectedVibrator = &mVibratorOL;
++#ifdef USE_LIBPALCLIENT
+         if (mVibSelector && mVibSelector->getVibForComposeApi() == VIB_TYPE_CL)
+             mSelectedVibrator = &mVibratorCL;
++        else
++            mVibratorCL.CheckAndCloseActiveCLHaptics();
++#endif
+ 
+         status = mSelectedVibrator->compose(composite, callback);
+         VibratorSelectionLock.unlock();
+         return status;
+     }
++
++    ndk::ScopedAStatus getResonantFrequency(float* resonantFreqHz) {
++        return mVibratorOL.getResonantFrequency(resonantFreqHz);
++    }
+ };
+ 
+ 
+@@ -321,8 +366,8 @@ ndk::ScopedAStatus Vibrator::alwaysOnDisable(int32_t id __unused) {
+     return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ }
+ 
+-ndk::ScopedAStatus Vibrator::getResonantFrequency(float* resonantFreqHz __unused) {
+-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
++ndk::ScopedAStatus Vibrator::getResonantFrequency(float* resonantFreqHz) {
++    return pImpl->getResonantFrequency(resonantFreqHz);
+ }
+ 
+ ndk::ScopedAStatus Vibrator::getQFactor(float* qFactor __unused) {
+@@ -361,4 +406,4 @@ ndk::ScopedAStatus Vibrator::composePwle(const std::vector<PrimitivePwle>& compo
+ }  // namespace vibrator
+ }  // namespace hardware
+ }  // namespace android
+-}  // namespace aidl
+\ No newline at end of file
++}  // namespace aidl
+diff --git a/aidl/VibratorCL/Android.bp b/aidl/VibratorCL/Android.bp
+index bf5c7ea..764a211 100644
+--- a/aidl/VibratorCL/Android.bp
++++ b/aidl/VibratorCL/Android.bp
+@@ -3,20 +3,28 @@ COMMON_CFLAGS += ["-Werror"]
+ 
+ cc_library_shared {
+     name: "vendor.qti.hardware.vibratorCL.impl",
++    enabled: select(soong_config_variable("qti_vibrator", "use_libpalclient"), {
++        true: true,
++        default: false,
++    }),
+     cflags: COMMON_CFLAGS,
+     vendor: true,
+     srcs: ["Vibrator.cpp"],
+-    include_dirs: ["vendor/qcom/opensource/pal/inc",
+-                   "vendor/qcom/proprietary/args/"],
+-    header_libs: [
+-        "libspf-headers",
+-        "libarosal_headers",
+-    ],
+-
++    header_libs: select(soong_config_variable("qti_vibrator", "libpalclient_namespace"), {
++        any @ value: [
++            "//" + value + ":libspf-headers",
++            "//" + value + ":libarosal_headers",
++            "//" + value + ":libarpal_headers",
++        ],
++        default: [],
++    }),
+     shared_libs: [
+         "android.hardware.vibrator-V2-ndk",
+         "libbinder_ndk",
+         "liblog",
+-        "libpalclient",
+-    ],
+-}
+\ No newline at end of file
++    ] + select(soong_config_variable("qti_vibrator", "libpalclient_namespace"), {
++        any @ value: ["//" + value + ":libpalclient"],
++        default: [],
++    }),
++    export_include_dirs: ["."],
++}
+diff --git a/aidl/VibratorOL/Android.bp b/aidl/VibratorOL/Android.bp
+index c0860ad..fb2d3d9 100644
+--- a/aidl/VibratorOL/Android.bp
++++ b/aidl/VibratorOL/Android.bp
+@@ -1,7 +1,10 @@
+ cc_library_shared {
+     name: "vendor.qti.hardware.vibratorOL.impl",
+     vendor: true,
+-    cflags: Common_CFlags,
++    cflags: Common_CFlags + select(soong_config_variable("qti_vibrator", "use_effect_stream"), {
++        true: ["-DUSE_EFFECT_STREAM"],
++        default: [],
++    }),
+     srcs: [
+         "Vibrator.cpp",
+         "VibratorOffload.cpp",
+@@ -10,10 +13,14 @@ cc_library_shared {
+         "libcutils",
+         "libutils",
+         "liblog",
+-        "libqtivibratoreffect",
+         "libqtivibratoreffectoffload",
+-        "libsoc_helper",
+         "libbinder_ndk",
+         "android.hardware.vibrator-V2-ndk",
++    ] + select(soong_config_variable("qti_vibrator", "effect_lib"), {
++        any @ value: [value],
++        default: ["libqtivibratoreffect"],
++    }),
++    header_libs: [
++        "libqtivibratoreffect_headers",
+     ],
+ }
+diff --git a/aidl/VibratorOL/Vibrator.cpp b/aidl/VibratorOL/Vibrator.cpp
+index f26c8ea..1ca076d 100644
+--- a/aidl/VibratorOL/Vibrator.cpp
++++ b/aidl/VibratorOL/Vibrator.cpp
+@@ -21,41 +21,40 @@
+  */
+ 
+ /*
+- * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
+- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
++ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  * SPDX-License-Identifier: BSD-3-Clause-Clear
+  */
+ 
+ #define LOG_TAG "vendor.qti.vibratorOL"
+ 
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <cutils/properties.h>
+ #include <dirent.h>
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <linux/input.h>
+ #include <log/log.h>
+ #include <string.h>
+-#include <unistd.h>
+-#include <bits/epoll_event.h>
+ #include <sys/ioctl.h>
+-#include <sys/epoll.h>
+-#include <sys/poll.h>
+-#include <thread>
++#include <unistd.h>
+ 
+ #include "Vibrator.h"
+ #ifdef USE_EFFECT_STREAM
+ #include "effect.h"
+ #endif
+ 
+-extern "C" {
+-#include "libsoc_helper.h"
+-}
+-
+ namespace aidl {
+ namespace android {
+ namespace hardware {
+ namespace vibrator {
+ 
+ #define STRONG_MAGNITUDE        0x7fff
+-#define MEDIUM_MAGNITUDE        0x5fff
++#define MEDIUM_MAGNITUDE        0x5999
+ #define LIGHT_MAGNITUDE         0x3fff
+ #define INVALID_VALUE           -1
+ #define CUSTOM_DATA_LEN         3
+@@ -63,6 +62,23 @@ namespace vibrator {
+ #define PRIMITIVE_ID_MASK       0x8000
+ #define MAX_PATTERN_ID          32767
+ 
++#define MSM_CPU_LAHAINA         415
++#define APQ_CPU_LAHAINA         439
++#define MSM_CPU_SHIMA           450
++#define MSM_CPU_SM8325          501
++#define APQ_CPU_SM8325P         502
++#define MSM_CPU_YUPIK           475
++#define MSM_CPU_CAPE            530
++#define APQ_CPU_CAPE            531
++#define MSM_CPU_TARO            457
++#define MSM_CPU_TARO_LTE        552
++#define MSM_CPU_KALAMA          519
++#define QCS_CPU_KALAMAP         603
++#define MSM_CPU_PINEAPPLE       557
++#define MSM_CPU_SUN             618
++#define MSM_CPU_CANOE           660
++#define MSM_CPU_WHALE           722
++
+ #define test_bit(bit, array)    ((array)[(bit)/8] & (1<<((bit)%8)))
+ 
+ static const char LED_DEVICE[] = "/sys/class/leds/vibrator";
+@@ -70,21 +86,48 @@ static const char HAPTICS_SYSFS[] = "/sys/class/qcom-haptics";
+ 
+ static constexpr int32_t ComposeDelayMaxMs = 1000;
+ static constexpr int32_t ComposeSizeMax = 256;
++static constexpr float kDefaultResonantFreqHz = 170.0f;
++static constexpr float kMinResonantFreqHz = 160.0f;
++static constexpr float kMaxResonantFreqHz = 180.0f;
++
++#ifdef USE_EFFECT_STREAM
++static inline long streamDurationCeilMs(const struct effect_stream *stream) {
++    return static_cast<long>(
++            (static_cast<uint64_t>(stream->length) * 1000ULL + stream->play_rate_hz - 1) /
++            stream->play_rate_hz);
++}
+ 
+-enum composeEvent {
+-    STOP_COMPOSE = 0,
+-};
++static inline bool isSustainedPrimitive(CompositePrimitive p) {
++    return p == CompositePrimitive::SPIN || p == CompositePrimitive::QUICK_RISE ||
++           p == CompositePrimitive::SLOW_RISE || p == CompositePrimitive::QUICK_FALL;
++}
++
++static inline float mapPrimitiveScale(CompositePrimitive p, float rawScale) {
++    if (rawScale <= 0.0f) {
++        return 0.0f;
++    }
++    const float clamped = std::clamp(rawScale, 0.0f, 1.0f);
++    const float floorScale = isSustainedPrimitive(p) ? 0.30f : 0.18f;
++    return floorScale + (1.0f - floorScale) * clamped;
++}
++
++static constexpr size_t kMaxStitchedFifoSamples = 8912;  // HAP530_HV hardware FIFO capacity (557 ms @ 16 kHz)
++static constexpr int32_t kMaxStitchedGapMs = 250;
++static constexpr float kMinStitchScaleRatio = 0.35f;
++static constexpr int8_t kMaxSustainedSample = 36;  // Hard safety ceiling (<= 2.32 Vpk @ 8200 mV)
++#endif
+ 
+ InputFFDevice::InputFFDevice()
+ {
+     DIR *dp;
++    FILE *fp = NULL;
+     struct dirent *dir;
+     uint8_t ffBitmask[FF_CNT / 8];
+     char devicename[PATH_MAX];
+     const char *INPUT_DIR = "/dev/input/";
+     char name[NAME_BUF_SIZE];
+     int fd, ret;
+-    soc_info_v0_1_t soc;
++    int soc = property_get_int32("ro.vendor.qti.soc_id", -1);
+ 
+     mVibraFd = INVALID_VALUE;
+     mSupportGain = false;
+@@ -92,6 +135,7 @@ InputFFDevice::InputFFDevice()
+     mSupportExternalControl = false;
+     mCurrAppId = INVALID_VALUE;
+     mCurrMagnitude = 0x7fff;
++    mCurrPlayGen = 0;
+     mInExternalControl = false;
+ 
+     dp = opendir(INPUT_DIR);
+@@ -121,8 +165,17 @@ InputFFDevice::InputFFDevice()
+             continue;
+         }
+ 
+-        if (strcmp(name, "qcom-hv-haptics") && strcmp(name, "qti-haptics")) {
+-            ALOGD("not a qcom/qti haptics device\n");
++        if (strcmp(name, "qcom-hv-haptics") && strcmp(name, "qti-haptics")
++                && strcmp(name, "aw-haptic-hv")
++                && strcmp(name, "aw8624_haptic")
++                && strcmp(name, "aw8695_haptic")
++                && strcmp(name, "aw8697_haptic")
++                && strcmp(name, "awinic_haptic")
++                && strcmp(name, "drv260x:haptics")
++                && strcmp(name, "drv2624:haptics")
++                && strcmp(name, "haptic_rt")
++                && strcmp(name, "si_haptic")) {
++            ALOGD("not a supported haptics device\n");
+             close(fd);
+             continue;
+         }
+@@ -143,12 +196,27 @@ InputFFDevice::InputFFDevice()
+             if (test_bit(FF_GAIN, ffBitmask))
+                 mSupportGain = true;
+ 
+-            get_soc_info(&soc);
+-            ALOGD("msm CPU SoC ID: %d\n", soc.msm_cpu);
+-            switch (soc.msm_cpu) {
++            if (soc <= 0 && (fp = fopen("/sys/devices/soc0/soc_id", "r")) != NULL) {
++                fscanf(fp, "%u", &soc);
++                fclose(fp);
++            }
++            switch (soc) {
++            case MSM_CPU_LAHAINA:
++            case APQ_CPU_LAHAINA:
++            case MSM_CPU_SHIMA:
++            case MSM_CPU_SM8325:
++            case APQ_CPU_SM8325P:
++            case MSM_CPU_TARO:
++            case MSM_CPU_TARO_LTE:
++            case MSM_CPU_YUPIK:
++            case MSM_CPU_CAPE:
++            case APQ_CPU_CAPE:
+             case MSM_CPU_KALAMA:
++            case QCS_CPU_KALAMAP:
+             case MSM_CPU_PINEAPPLE:
+             case MSM_CPU_SUN:
++            case MSM_CPU_CANOE:
++            case MSM_CPU_WHALE:
+                 mSupportExternalControl = true;
+                 break;
+             default:
+@@ -164,6 +232,13 @@ InputFFDevice::InputFFDevice()
+     closedir(dp);
+ }
+ 
++InputFFDevice::~InputFFDevice() {
++    if (mVibraFd != INVALID_VALUE) {
++        close(mVibraFd);
++        mVibraFd = INVALID_VALUE;
++    }
++}
++
+ bool InputFFDevice::isPresent() {
+     return (mVibraFd != INVALID_VALUE);
+ }
+@@ -186,40 +261,48 @@ bool InputFFDevice::isPresent() {
+  *                    kernel driver, and the rest two parameters are used for returning
+  *                    back the real playing length from kernel driver.
+  */
+-int InputFFDevice::play(int effectId, uint32_t timeoutMs, long *playLengthMs) {
++int InputFFDevice::play(int effectId, uint32_t timeoutMs, int16_t magnitude, uint64_t playGen,
++                        long *playLengthMs) {
+     struct ff_effect effect;
+     struct input_event play;
+     int16_t data[CUSTOM_DATA_LEN] = {0, 0, 0};
+     int ret;
+ #ifdef USE_EFFECT_STREAM
+-    const struct effect_stream *stream;
++    const struct effect_stream *stream = NULL;
+ #endif
+ 
+-    mtx.lock();
++    std::lock_guard<std::mutex> lock(mtx);
+     /* For QMAA compliance, return OK even if vibrator device doesn't exist */
+     if (!isPresent()) {
+         if (playLengthMs != NULL)
+             *playLengthMs = 0;
+-            mtx.unlock();
+-            return 0;
++        return 0;
++    }
++
++    if (playGen < mCurrPlayGen) {
++        return (timeoutMs == 0) ? 0 : -ECANCELED;
+     }
+ 
+     if (timeoutMs != 0) {
++        mCurrPlayGen = playGen;
+         if (mCurrAppId != INVALID_VALUE) {
+             ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
+             if (ret == -1) {
+                 ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
+-                goto errout;
++                mCurrAppId = INVALID_VALUE;
++                return ret;
+             }
+             mCurrAppId = INVALID_VALUE;
+         }
+ 
++        const int16_t effectiveMagnitude = (magnitude >= 0) ? magnitude : mCurrMagnitude;
++
+         memset(&effect, 0, sizeof(effect));
+         if (effectId != INVALID_VALUE) {
+             data[0] = effectId;
+             effect.type = FF_PERIODIC;
+             effect.u.periodic.waveform = FF_CUSTOM;
+-            effect.u.periodic.magnitude = mCurrMagnitude;
++            effect.u.periodic.magnitude = effectiveMagnitude;
+             effect.u.periodic.custom_data = data;
+             effect.u.periodic.custom_len = sizeof(int16_t) * CUSTOM_DATA_LEN;
+ #ifdef USE_EFFECT_STREAM
+@@ -231,7 +314,7 @@ int InputFFDevice::play(int effectId, uint32_t timeoutMs, long *playLengthMs) {
+ #endif
+         } else {
+             effect.type = FF_CONSTANT;
+-            effect.u.constant.level = mCurrMagnitude;
++            effect.u.constant.level = effectiveMagnitude;
+             effect.replay.length = timeoutMs;
+         }
+ 
+@@ -241,7 +324,8 @@ int InputFFDevice::play(int effectId, uint32_t timeoutMs, long *playLengthMs) {
+         ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCSFF, &effect));
+         if (ret == -1) {
+             ALOGE("ioctl EVIOCSFF failed, errno = %d", -errno);
+-            goto errout;
++            mCurrAppId = INVALID_VALUE;
++            return ret;
+         }
+ 
+         mCurrAppId = effect.id;
+@@ -249,7 +333,7 @@ int InputFFDevice::play(int effectId, uint32_t timeoutMs, long *playLengthMs) {
+             *playLengthMs = data[1] * 1000 + data[2];
+ #ifdef USE_EFFECT_STREAM
+             if (stream != NULL && stream->play_rate_hz != 0)
+-                *playLengthMs = ((stream->length * 1000) / stream->play_rate_hz) + 1;
++                *playLengthMs = streamDurationCeilMs(stream);
+ #endif
+         }
+ 
+@@ -261,46 +345,56 @@ int InputFFDevice::play(int effectId, uint32_t timeoutMs, long *playLengthMs) {
+         ret = TEMP_FAILURE_RETRY(write(mVibraFd, (const void*)&play, sizeof(play)));
+         if (ret == -1) {
+             ALOGE("write failed, errno = %d\n", -errno);
+-            ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
+-            if (ret == -1)
++            if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) == -1)
+                 ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
+-            goto errout;
++            mCurrAppId = INVALID_VALUE;
++            return ret;
+         }
+-    } else if (mCurrAppId != INVALID_VALUE) {
+-        ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
+-        if (ret == -1) {
+-            ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
+-            goto errout;
++    } else {
++        mCurrPlayGen = playGen;
++        if (mCurrAppId != INVALID_VALUE) {
++            ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
++            mCurrAppId = INVALID_VALUE;
++            if (ret == -1) {
++                ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
++                return ret;
++            }
+         }
+-        mCurrAppId = INVALID_VALUE;
+     }
+-    mtx.unlock();
+     return 0;
++}
+ 
+-errout:
+-    mCurrAppId = INVALID_VALUE;
+-    mtx.unlock();
+-    return ret;
++int InputFFDevice::on(int32_t timeoutMs, uint64_t playGen) {
++    return play(INVALID_VALUE, timeoutMs, INVALID_VALUE, playGen, NULL);
+ }
+ 
+-int InputFFDevice::on(int32_t timeoutMs) {
+-    return play(INVALID_VALUE, timeoutMs, NULL);
++int InputFFDevice::off(uint64_t playGen) {
++    return play(INVALID_VALUE, 0, INVALID_VALUE, playGen, NULL);
+ }
+ 
+-int InputFFDevice::off() {
+-    return play(INVALID_VALUE, 0, NULL);
++void InputFFDevice::eraseIfGen(uint64_t playGen) {
++    std::lock_guard<std::mutex> lock(mtx);
++    if (!isPresent() || mCurrAppId == INVALID_VALUE || mCurrPlayGen != playGen) {
++        return;
++    }
++
++    if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) == -1) {
++        ALOGE("async ioctl EVIOCRMFF failed, errno = %d", -errno);
++    }
++    mCurrAppId = INVALID_VALUE;
+ }
+ 
+ int InputFFDevice::setAmplitude(uint8_t amplitude) {
+-    int tmp, ret;
+-    struct input_event ie;
++    std::lock_guard<std::mutex> lock(mtx);
++    int32_t tmp;
++    int ret;
++    struct input_event ie = {};
+ 
+     /* For QMAA compliance, return OK even if vibrator device doesn't exist */
+     if (!isPresent())
+         return 0;
+ 
+-    tmp = amplitude * (STRONG_MAGNITUDE - LIGHT_MAGNITUDE) / 255;
+-    tmp += LIGHT_MAGNITUDE;
++    tmp = amplitude * STRONG_MAGNITUDE / 255;
+     ie.type = EV_FF;
+     ie.code = FF_GAIN;
+     ie.value = tmp;
+@@ -311,11 +405,14 @@ int InputFFDevice::setAmplitude(uint8_t amplitude) {
+         return ret;
+     }
+ 
+-    mCurrMagnitude = tmp;
++    mCurrMagnitude = static_cast<int16_t>(tmp);
+     return 0;
+ }
+ 
+-int InputFFDevice::playEffect(int effectId, EffectStrength es, long *playLengthMs) {
++int InputFFDevice::playEffect(int effectId, EffectStrength es, uint64_t playGen,
++                              long *playLengthMs) {
++    int16_t magnitude;
++
+     if (effectId > MAX_PATTERN_ID) {
+         ALOGE("effect id %d exceeds %d", effectId, MAX_PATTERN_ID);
+         return -1;
+@@ -323,23 +420,24 @@ int InputFFDevice::playEffect(int effectId, EffectStrength es, long *playLengthM
+ 
+     switch (es) {
+     case EffectStrength::LIGHT:
+-        mCurrMagnitude = LIGHT_MAGNITUDE;
++        magnitude = LIGHT_MAGNITUDE;
+         break;
+     case EffectStrength::MEDIUM:
+-        mCurrMagnitude = MEDIUM_MAGNITUDE;
++        magnitude = MEDIUM_MAGNITUDE;
+         break;
+     case EffectStrength::STRONG:
+-        mCurrMagnitude = STRONG_MAGNITUDE;
++        magnitude = STRONG_MAGNITUDE;
+         break;
+     default:
+         return -1;
+     }
+ 
+-    return play(effectId, INVALID_VALUE, playLengthMs);
++    return play(effectId, INVALID_VALUE, magnitude, playGen, playLengthMs);
+ }
+ 
+-int InputFFDevice::playPrimitive(int primitiveId, float amplitude, long *playLengthMs) {
+-    int8_t tmp;
++int InputFFDevice::playPrimitive(int primitiveId, float amplitude, uint64_t playGen,
++                                 long *playLengthMs) {
++    int16_t magnitude;
+     int ret = 0;
+ 
+     if (primitiveId > MAX_PATTERN_ID) {
+@@ -347,23 +445,98 @@ int InputFFDevice::playPrimitive(int primitiveId, float amplitude, long *playLen
+         return -1;
+     }
+ 
++#ifdef USE_EFFECT_STREAM
++    const float mapped = mapPrimitiveScale(static_cast<CompositePrimitive>(primitiveId), amplitude);
++#else
++    const float mapped = std::clamp(amplitude, 0.0f, 1.0f);
++#endif
+     primitiveId |= PRIMITIVE_ID_MASK;
+-    tmp = (uint8_t)(amplitude * 0xff);
+-    mCurrMagnitude = tmp * (STRONG_MAGNITUDE - LIGHT_MAGNITUDE) / 255;
+-    mCurrMagnitude += LIGHT_MAGNITUDE;
++    magnitude = static_cast<int16_t>(std::lround(mapped * STRONG_MAGNITUDE));
+ 
+-    ret = play(primitiveId, INVALID_VALUE, playLengthMs);
+-    if (ret != 0)
++    ret = play(primitiveId, INVALID_VALUE, magnitude, playGen, playLengthMs);
++    if (ret != 0 && ret != -ECANCELED)
+         ALOGE("Failed to play primitive %d", primitiveId);
+ 
+     return ret;
+ }
+ 
++#ifdef USE_EFFECT_STREAM
++int InputFFDevice::playCustomStream(const struct effect_stream *stream, int16_t magnitude,
++                                    uint64_t playGen, long *playLengthMs) {
++    struct ff_effect effect;
++    struct input_event playEv;
++    int ret;
++
++    if (stream == NULL || stream->data == NULL || stream->length == 0 || stream->play_rate_hz == 0) {
++        return -EINVAL;
++    }
++
++    std::lock_guard<std::mutex> lock(mtx);
++    if (!isPresent()) {
++        if (playLengthMs != NULL) {
++            *playLengthMs = 0;
++        }
++        return 0;
++    }
++
++    if (playGen < mCurrPlayGen) {
++        return -ECANCELED;
++    }
++
++    mCurrPlayGen = playGen;
++    if (mCurrAppId != INVALID_VALUE) {
++        ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
++        mCurrAppId = INVALID_VALUE;
++        if (ret == -1) {
++            ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
++            return ret;
++        }
++    }
++
++    memset(&effect, 0, sizeof(effect));
++    effect.type = FF_PERIODIC;
++    effect.u.periodic.waveform = FF_CUSTOM;
++    effect.u.periodic.magnitude = std::clamp<int16_t>(magnitude, 0, STRONG_MAGNITUDE);
++    effect.u.periodic.custom_data = reinterpret_cast<int16_t *>(const_cast<struct effect_stream *>(stream));
++    effect.u.periodic.custom_len = sizeof(*stream);
++    effect.id = INVALID_VALUE;
++    effect.replay.delay = 0;
++
++    ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCSFF, &effect));
++    if (ret == -1) {
++        ALOGE("ioctl EVIOCSFF (stitched) failed, errno = %d", -errno);
++        mCurrAppId = INVALID_VALUE;
++        return ret;
++    }
++
++    mCurrAppId = effect.id;
++    if (playLengthMs != NULL) {
++        *playLengthMs = streamDurationCeilMs(stream);
++    }
++
++    playEv.value = 1;
++    playEv.type = EV_FF;
++    playEv.code = mCurrAppId;
++    playEv.time.tv_sec = 0;
++    playEv.time.tv_usec = 0;
++    ret = TEMP_FAILURE_RETRY(write(mVibraFd, &playEv, sizeof(playEv)));
++    if (ret == -1) {
++        ALOGE("write (stitched) failed, errno = %d", -errno);
++        if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) == -1)
++            ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
++        mCurrAppId = INVALID_VALUE;
++        return ret;
++    }
++    return 0;
++}
++#endif
++
+ LedVibratorDevice::LedVibratorDevice() {
+     char devicename[PATH_MAX];
+     int fd;
+ 
+     mDetected = false;
++    mIsLdo = false;
+ 
+     snprintf(devicename, sizeof(devicename), "%s/%s", LED_DEVICE, "activate");
+     fd = TEMP_FAILURE_RETRY(open(devicename, O_RDWR));
+@@ -373,6 +546,9 @@ LedVibratorDevice::LedVibratorDevice() {
+     }
+ 
+     mDetected = true;
++
++    snprintf(devicename, sizeof(devicename), "%s/%s", LED_DEVICE, "device/driver");
++    mIsLdo = realpath(devicename, devicename) && strstr(devicename, "/qcom,qpnp-vibrator-ldo");
+ }
+ 
+ int LedVibratorDevice::write_value(const char *file, const char *value) {
+@@ -469,73 +645,326 @@ static bool is_VI_sense_supported() {
+     return atoi(visense);
+ }
+ 
+-VibratorOL::VibratorOL() {
+-    struct epoll_event ev;
++float VibratorOL::readResonantFrequencyHz() {
++    char path[64];
++    char buf[32] = {};
+ 
+-    mSupportVISense = is_VI_sense_supported();
++    snprintf(path, sizeof(path), "%s/lra_frequency_hz", HAPTICS_SYSFS);
++    int fd = TEMP_FAILURE_RETRY(open(path, O_RDONLY));
++    if (fd < 0) {
++        ALOGW("Open %s failed (errno=%d), using default %.1f Hz", path, errno,
++              kDefaultResonantFreqHz);
++        return kDefaultResonantFreqHz;
++    }
+ 
+-    epollfd = INVALID_VALUE;
+-    pipefd[0] = INVALID_VALUE;
+-    pipefd[1] = INVALID_VALUE;
+-    inComposition = false;
++    ssize_t n = TEMP_FAILURE_RETRY(read(fd, buf, sizeof(buf) - 1));
++    close(fd);
++    if (n <= 0) {
++        return kDefaultResonantFreqHz;
++    }
+ 
+-    if (!ff.mSupportEffects)
+-        return;
++    char *end = nullptr;
++    long deciHz = std::strtol(buf, &end, 10);
++    if (end == buf || deciHz <= 0) {
++        return kDefaultResonantFreqHz;
++    }
+ 
+-    if (pipe(pipefd)) {
+-        ALOGE("Failed to get pipefd error=%d", errno);
+-        return;
++    // Kernel exports cl_f_lra in 0.1 Hz units (e.g. "1699 Hz" -> 169.9 Hz).
++    float freqHz = static_cast<float>(deciHz) / 10.0f;
++    return std::clamp(freqHz, kMinResonantFreqHz, kMaxResonantFreqHz);
++}
++
++VibratorOL::VibratorOL()
++    : mResonantFreqHz(kDefaultResonantFreqHz), mActiveGen(0), mShutdown(false) {
++    mSupportVISense = is_VI_sense_supported();
++    if (!ledVib.mDetected && ff.isPresent()) {
++        mResonantFreqHz = readResonantFrequencyHz();
+     }
++    mWorkerThread = std::thread(&VibratorOL::workerLoop, this);
++}
+ 
+-    epollfd = epoll_create1(0);
+-    if (epollfd < 0) {
+-        ALOGE("Failed to create epoll fd error=%d", errno);
+-        goto pipefd_close;
++VibratorOL::~VibratorOL() {
++    {
++        std::lock_guard<std::mutex> lk(mWorkMtx);
++        mShutdown = true;
++        ++mActiveGen;
++        mJob = {};
++    }
++    mWorkCv.notify_all();
++    if (mWorkerThread.joinable()) {
++        mWorkerThread.join();
+     }
++}
+ 
+-    ev.events = EPOLLIN;
+-    ev.data.fd = pipefd[0];
++void VibratorOL::workerLoop() {
++    std::unique_lock<std::mutex> lk(mWorkMtx);
++    while (!mShutdown) {
++        mWorkCv.wait(lk, [this] { return mShutdown || mJob.type != WorkerJobType::NONE; });
++        if (mShutdown) {
++            break;
++        }
+ 
+-    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, pipefd[0], &ev) == -1) {
+-        ALOGE("Failed to add pipefd to epoll ctl error=%d", errno);
+-        goto epollfd_close;
+-    }
++        WorkerJob job = std::move(mJob);
++        mJob = {};
++
++        bool completed = false;
++        if (job.type == WorkerJobType::WAIT_SINGLE) {
++            if (job.durationMs > 0) {
++                mWorkCv.wait_for(lk, std::chrono::milliseconds(job.durationMs),
++                                 [this, gen = job.gen] {
++                                     return mShutdown || mActiveGen != gen;
++                                 });
++            }
++            completed = !mShutdown && (mActiveGen == job.gen);
++        } else if (job.type == WorkerJobType::COMPOSE) {
++            completed = true;
++            bool handledStitched = false;
++#ifdef USE_EFFECT_STREAM
++            // Stitch multi-primitive compositions into one atomic 16 kHz FIFO upload when
++            // they fit HAP530_HV's 8,912-sample hardware FIFO and stay within dynamic ratio.
++            if (job.composite.size() >= 2) {
++                bool canStitch = true;
++                int32_t leadingDelayMs = 0;
++                bool seenActive = false;
++                uint32_t sampleRateHz = 0;
++                float minScale = 1.0f;
++                float maxScale = 0.0f;
++                size_t totalSamples = 0;
++                size_t activeCount = 0;
++
++                for (const auto& e : job.composite) {
++                    if (!seenActive) {
++                        leadingDelayMs += e.delayMs;
++                    } else if (e.delayMs > kMaxStitchedGapMs) {
++                        canStitch = false;
++                        break;
++                    }
++                    if (e.primitive == CompositePrimitive::NOOP || e.scale <= 0.0f) {
++                        if (seenActive || e.primitive != CompositePrimitive::NOOP) {
++                            canStitch = false;
++                            break;
++                        }
++                        continue;
++                    }
++                    const int32_t effId = static_cast<int32_t>(e.primitive) | PRIMITIVE_ID_MASK;
++                    const struct effect_stream *s = get_effect_stream(effId);
++                    if (s == NULL || s->data == NULL || s->length == 0 || s->play_rate_hz == 0) {
++                        canStitch = false;
++                        break;
++                    }
++                    if (sampleRateHz == 0) {
++                        sampleRateHz = s->play_rate_hz;
++                    } else if (s->play_rate_hz != sampleRateHz) {
++                        canStitch = false;
++                        break;
++                    }
++                    if (seenActive && e.delayMs > 0) {
++                        totalSamples += (static_cast<size_t>(e.delayMs) * sampleRateHz) / 1000ULL;
++                    }
++                    totalSamples += s->length;
++                    if (totalSamples > kMaxStitchedFifoSamples) {
++                        canStitch = false;
++                        break;
++                    }
++                    const float effScale = mapPrimitiveScale(e.primitive, e.scale);
++                    minScale = std::min(minScale, effScale);
++                    maxScale = std::max(maxScale, effScale);
++                    seenActive = true;
++                    ++activeCount;
++                }
+ 
+-    return;
++                if (canStitch && activeCount >= 2 && maxScale > 0.0f &&
++                    (minScale / maxScale) >= kMinStitchScaleRatio) {
++                    handledStitched = true;
++                    if (leadingDelayMs > 0) {
++                        mWorkCv.wait_for(lk, std::chrono::milliseconds(leadingDelayMs),
++                                         [this, gen = job.gen] {
++                                             return mShutdown || mActiveGen != gen;
++                                         });
++                        if (mShutdown || mActiveGen != job.gen) {
++                            completed = false;
++                        }
++                    }
++                    if (completed) {
++                        std::vector<int8_t> pcm;
++                        pcm.reserve(totalSamples);
++                        bool started = false;
++                        uint32_t firstEffectId = 0;
++                        for (const auto& e : job.composite) {
++                            if (e.primitive == CompositePrimitive::NOOP) {
++                                continue;
++                            }
++                            if (started && e.delayMs > 0) {
++                                const size_t gap =
++                                        (static_cast<size_t>(e.delayMs) * sampleRateHz) / 1000ULL;
++                                pcm.insert(pcm.end(), gap, 0);
++                            }
++                            const int32_t effId =
++                                    static_cast<int32_t>(e.primitive) | PRIMITIVE_ID_MASK;
++                            const struct effect_stream *s = get_effect_stream(effId);
++                            if (!started) {
++                                firstEffectId = s->effect_id;
++                                started = true;
++                            }
++                            const float ratio =
++                                    std::clamp(mapPrimitiveScale(e.primitive, e.scale) / maxScale,
++                                               0.0f, 1.0f);
++                            const long cap =
++                                    isSustainedPrimitive(e.primitive) ? kMaxSustainedSample : 127L;
++                            for (uint32_t i = 0; i < s->length; ++i) {
++                                const long v = std::lround(static_cast<double>(s->data[i]) * ratio);
++                                pcm.push_back(static_cast<int8_t>(std::clamp(v, -cap, cap)));
++                            }
++                        }
++                        const struct effect_stream stitched{
++                                firstEffectId, static_cast<uint32_t>(pcm.size()), sampleRateHz,
++                                pcm.data()};
++                        const int16_t mag = static_cast<int16_t>(
++                                std::lround(std::clamp(maxScale, 0.0f, 1.0f) * STRONG_MAGNITUDE));
++                        lk.unlock();
++                        long playLengthMs = 0;
++                        const int ret = ff.playCustomStream(&stitched, mag, job.gen, &playLengthMs);
++                        lk.lock();
++                        if (mShutdown || mActiveGen != job.gen || ret == -ECANCELED) {
++                            completed = false;
++                        } else if (ret == 0 && playLengthMs > 0) {
++                            mWorkCv.wait_for(lk, std::chrono::milliseconds(playLengthMs),
++                                             [this, gen = job.gen] {
++                                                 return mShutdown || mActiveGen != gen;
++                                             });
++                            if (mShutdown || mActiveGen != job.gen) {
++                                completed = false;
++                            }
++                        }
++                    }
++                }
++            }
++#endif
++            if (!handledStitched) {
++                for (size_t idx = 0; idx < job.composite.size(); ++idx) {
++                    const auto& e = job.composite[idx];
++                    if (e.delayMs > 0) {
++                        mWorkCv.wait_for(lk, std::chrono::milliseconds(e.delayMs),
++                                         [this, gen = job.gen] {
++                                             return mShutdown || mActiveGen != gen;
++                                         });
++                        if (mShutdown || mActiveGen != job.gen) {
++                            completed = false;
++                            break;
++                        }
++                    }
++
++                    if (e.primitive == CompositePrimitive::NOOP) {
++                        continue;
++                    }
++
++                    if (e.scale <= 0.0f) {
++                        int32_t silentDurMs = 0;
++                        if (getPrimitiveDuration(e.primitive, &silentDurMs).isOk() && silentDurMs > 0) {
++                            mWorkCv.wait_for(lk, std::chrono::milliseconds(silentDurMs),
++                                             [this, gen = job.gen] {
++                                                 return mShutdown || mActiveGen != gen;
++                                             });
++                            if (mShutdown || mActiveGen != job.gen) {
++                                completed = false;
++                                break;
++                            }
++                        }
++                        continue;
++                    }
++
++                    // Unlock mWorkMtx across kernel FF ioctl/write so worker waiting never blocks
++                    // preemption; kernel access still synchronizes on ff.mtx where stale gen is rejected.
++                    lk.unlock();
++                    long playLengthMs = 0;
++                    int ret = ff.playPrimitive(static_cast<int>(e.primitive), e.scale, job.gen,
++                                               &playLengthMs);
++                    lk.lock();
++                    if (mShutdown || mActiveGen != job.gen || ret == -ECANCELED) {
++                        completed = false;
++                        break;
++                    }
++                    if (ret != 0) {
++                        // Non-preempted driver error: abort remaining primitives but still invoke
++                        // onComplete() so VibratorManagerService does not stall until watchdog.
++                        break;
++                    }
++
++                    const bool nextNeedsBrakeMargin =
++                            (idx + 1 < job.composite.size() && job.composite[idx + 1].delayMs == 0);
++                    const long waitMs = playLengthMs + (nextNeedsBrakeMargin ? 3 : 0);
++                    if (waitMs > 0) {
++                        mWorkCv.wait_for(lk, std::chrono::milliseconds(waitMs),
++                                         [this, gen = job.gen] {
++                                             return mShutdown || mActiveGen != gen;
++                                         });
++                        if (mShutdown || mActiveGen != job.gen) {
++                            completed = false;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
+ 
+-epollfd_close:
+-    close(epollfd);
+-    epollfd = INVALID_VALUE;
+-pipefd_close:
+-    close(pipefd[0]);
+-    close(pipefd[1]);
+-    pipefd[0] = INVALID_VALUE;
+-    pipefd[1] = INVALID_VALUE;
+-}
++        constexpr int kBrakingDrainMarginMs = 4;
++        int postCallbackEraseDelayMs = 15;
++        if (completed && job.eraseOnComplete && job.callback != nullptr &&
++            !mShutdown && mActiveGen == job.gen) {
++            // CompleteEffectVibratorStep invokes off() immediately upon onComplete(); wait
++            // past the LRA active-braking / SPMI FIFO drain tail before firing the callback.
++            mWorkCv.wait_for(lk, std::chrono::milliseconds(kBrakingDrainMarginMs),
++                             [this, gen = job.gen] {
++                                 return mShutdown || mActiveGen != gen;
++                             });
++            completed = !mShutdown && (mActiveGen == job.gen);
++            postCallbackEraseDelayMs = 15 - kBrakingDrainMarginMs;
++        }
+ 
+-VibratorOL::~VibratorOL() {
+-    if (epollfd != INVALID_VALUE)
+-        close(epollfd);
+-    if (pipefd[0] != INVALID_VALUE)
+-        close(pipefd[0]);
+-    if (pipefd[1] != INVALID_VALUE)
+-        close(pipefd[1]);
++        // Release mWorkMtx before binder callback so incoming taps never block on callback IPC.
++        lk.unlock();
++        if (completed && job.callback != nullptr && !job.callback->onComplete().isOk()) {
++            ALOGE("Failed to call onComplete");
++        }
++        lk.lock();
++
++        if (completed && job.eraseOnComplete && !mShutdown && mActiveGen == job.gen) {
++            mWorkCv.wait_for(lk, std::chrono::milliseconds(postCallbackEraseDelayMs),
++                             [this, gen = job.gen] {
++                                 return mShutdown || mActiveGen != gen;
++                             });
++            const bool shouldErase = !mShutdown && (mActiveGen == job.gen);
++            lk.unlock();
++            if (shouldErase) {
++                ff.eraseIfGen(job.gen);
++            }
++            lk.lock();
++        }
++    }
+ }
+ 
++#ifndef USE_EFFECT_STREAM
++static int getPrimitiveDurationFromSysfs(uint32_t primitive_id, int32_t* durationMs);
++#endif
++
+ ndk::ScopedAStatus VibratorOL::getCapabilities(int32_t* _aidl_return) {
+     *_aidl_return = IVibrator::CAP_ON_CALLBACK;
+ 
+     if (ledVib.mDetected) {
+-        *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK;
+         ALOGD("QTI Vibrator reporting capabilities: %d", *_aidl_return);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
++    if (ff.isPresent())
++        *_aidl_return |= IVibrator::CAP_GET_RESONANT_FREQUENCY;
+     if (ff.mSupportGain)
+         *_aidl_return |= IVibrator::CAP_AMPLITUDE_CONTROL;
+     if (ff.mSupportEffects) {
+-       *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK;
+-       *_aidl_return |= IVibrator::CAP_COMPOSE_EFFECTS;
++        *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK;
++        std::vector<CompositePrimitive> supportedPrimitives;
++        getSupportedPrimitives(&supportedPrimitives);
++        if (supportedPrimitives.size() > 0)
++            *_aidl_return |= IVibrator::CAP_COMPOSE_EFFECTS;
+     }
+     if (ff.mSupportExternalControl)
+         *_aidl_return |= IVibrator::CAP_EXTERNAL_CONTROL;
+@@ -546,24 +975,21 @@ ndk::ScopedAStatus VibratorOL::getCapabilities(int32_t* _aidl_return) {
+ 
+ ndk::ScopedAStatus VibratorOL::off() {
+     int ret;
+-    int composeEven = STOP_COMPOSE;
+ 
+     ALOGD("QTI Vibrator off");
+-    if (ledVib.mDetected)
+-        ret = ledVib.off();
+-    else
+-        ret = ff.off();
++    {
++        std::lock_guard<std::mutex> lk(mWorkMtx);
++        const uint64_t gen = ++mActiveGen;
++        mJob = {};
++        if (ledVib.mDetected)
++            ret = ledVib.off();
++        else
++            ret = ff.off(gen);
++    }
++    mWorkCv.notify_all();
+     if (ret != 0)
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
+ 
+-    if (inComposition) {
+-        ret = write(pipefd[1], &composeEven, sizeof(composeEven));
+-        if (ret < 0) {
+-            ALOGE("Failed to send STOP_COMPOSE event");
+-            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
+-        }
+-    }
+-
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -571,34 +997,53 @@ ndk::ScopedAStatus VibratorOL::on(int32_t timeoutMs,
+                                 const std::shared_ptr<IVibratorCallback>& callback) {
+     int ret;
+ 
++    if (timeoutMs <= 0) {
++        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
++    }
++
++    if (ledVib.mIsLdo) {
++        // See QPNP_VIB_MIN_PLAY_MS, QPNP_VIB_MAX_PLAY_MS in leds-qpnp-vibrator-ldo.c
++        timeoutMs = std::clamp(timeoutMs, 50, 15000);
++    } else if (!ledVib.mDetected && timeoutMs > UINT16_MAX) {
++        timeoutMs = UINT16_MAX;
++    }
++
+     ALOGD("Vibrator on for timeoutMs: %d", timeoutMs);
+-    if (ledVib.mDetected)
+-        ret = ledVib.on(timeoutMs);
+-    else
+-        ret = ff.on(timeoutMs);
++    {
++        std::lock_guard<std::mutex> lk(mWorkMtx);
++        const uint64_t gen = ++mActiveGen;
++        mJob = {};
+ 
+-    if (ret != 0)
+-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
++        if (ledVib.mDetected)
++            ret = ledVib.on(timeoutMs);
++        else
++            ret = ff.on(timeoutMs, gen);
+ 
+-    if (callback != nullptr) {
+-        std::thread([=] {
+-            ALOGD("Starting on on another thread");
+-            usleep(timeoutMs * 1000);
+-            ALOGD("Notifying on complete");
+-            if (!callback->onComplete().isOk()) {
+-                ALOGE("Failed to call onComplete");
+-            }
+-        }).detach();
++        if (ret != 0) {
++            mWorkCv.notify_all();
++            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
++        }
++
++        if (callback != nullptr || (!ledVib.mDetected && timeoutMs > 0)) {
++            mJob.type = WorkerJobType::WAIT_SINGLE;
++            mJob.gen = gen;
++            mJob.durationMs = timeoutMs;
++            mJob.eraseOnComplete = !ledVib.mDetected;
++            mJob.callback = callback;
++        }
+     }
++    mWorkCv.notify_one();
+ 
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus VibratorOL::perform(Effect effect, EffectStrength es, const std::shared_ptr<IVibratorCallback>& callback, int32_t* _aidl_return) {
+-    long playLengthMs;
++ndk::ScopedAStatus VibratorOL::perform(Effect effect, EffectStrength es,
++                                     const std::shared_ptr<IVibratorCallback>& callback,
++                                     int32_t* _aidl_return) {
++    long playLengthMs = 0;
+     int ret;
+ 
+-    if (ledVib.mDetected)
++    if (ledVib.mDetected || !ff.mSupportEffects)
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ 
+     ALOGD("Vibrator perform effect %d", effect);
+@@ -608,42 +1053,67 @@ ndk::ScopedAStatus VibratorOL::perform(Effect effect, EffectStrength es, const s
+              ((effect > Effect::HEAVY_CLICK) && (effect < Effect::RINGTONE_12)) ||
+              (effect > Effect::RINGTONE_15))
+              return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+-    } else {
++    }
++    else {
++#ifndef USE_EFFECT_STREAM
+          if (effect < Effect::CLICK || effect > Effect::HEAVY_CLICK)
++#else
++         if (effect < Effect::CLICK || effect > Effect::TEXTURE_TICK ||
++             !get_effect_stream(static_cast<int32_t>(effect)))
++#endif
+              return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+     }
+ 
+     if (es != EffectStrength::LIGHT && es != EffectStrength::MEDIUM && es != EffectStrength::STRONG)
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ 
+-    ret = ff.playEffect((static_cast<int>(effect)), es, &playLengthMs);
+-    if (ret != 0)
+-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
++    {
++        std::lock_guard<std::mutex> lk(mWorkMtx);
++        const uint64_t gen = ++mActiveGen;
++        mJob = {};
++
++        ret = ff.playEffect(static_cast<int>(effect), es, gen, &playLengthMs);
++        if (ret != 0) {
++            mWorkCv.notify_all();
++            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
++        }
+ 
+-    if (callback != nullptr) {
+-        std::thread([=] {
+-            ALOGD("Starting perform on another thread");
+-            usleep(playLengthMs * 1000);
+-            ALOGD("Notifying perform complete");
+-            callback->onComplete();
+-        }).detach();
++        mJob.type = WorkerJobType::WAIT_SINGLE;
++        mJob.gen = gen;
++        mJob.durationMs = static_cast<int32_t>(playLengthMs);
++        mJob.eraseOnComplete = true;
++        mJob.callback = callback;
+     }
++    mWorkCv.notify_one();
+ 
+-    *_aidl_return = playLengthMs;
++    *_aidl_return = static_cast<int32_t>(playLengthMs);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus VibratorOL::getSupportedEffects(std::vector<Effect>* _aidl_return) {
+-    if (ledVib.mDetected)
++    if (ledVib.mDetected || !ff.mSupportEffects)
+         return ndk::ScopedAStatus::ok();
+ 
+-        if (Offload.mEnabled == 1)
++        if (Offload.mEnabled == 1) {
+             *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::THUD,
+                              Effect::POP, Effect::HEAVY_CLICK, Effect::RINGTONE_12,
+                              Effect::RINGTONE_13, Effect::RINGTONE_14, Effect::RINGTONE_15};
+-        else
+-            *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::THUD,
+-                             Effect::POP, Effect::HEAVY_CLICK};
++            return ndk::ScopedAStatus::ok();
++        }
++#ifndef USE_EFFECT_STREAM
++        *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::THUD,
++                         Effect::POP, Effect::HEAVY_CLICK};
++#else
++    for (int32_t effectId = static_cast<int32_t>(Effect::CLICK);
++         effectId <= static_cast<int32_t>(Effect::TEXTURE_TICK);
++         effectId++) {
++        const struct effect_stream *stream;
++
++        stream = get_effect_stream(effectId);
++        if (stream)
++            _aidl_return->push_back(static_cast<Effect>(effectId));
++    }
++#endif
+ 
+     return ndk::ScopedAStatus::ok();
+ }
+@@ -652,12 +1122,15 @@ ndk::ScopedAStatus VibratorOL::setAmplitude(float amplitude) {
+     uint8_t tmp;
+     int ret;
+ 
+-    if (ledVib.mDetected)
++    if (ledVib.mDetected || !ff.mSupportGain)
++        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
++
++    if (!ff.mSupportGain)
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ 
+     ALOGD("Vibrator set amplitude: %f", amplitude);
+ 
+-    if (amplitude <= 0.0f || amplitude > 1.0f)
++    if (!(amplitude > 0.0f && amplitude <= 1.0f))
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
+ 
+     if (ff.mInExternalControl)
+@@ -693,21 +1166,12 @@ ndk::ScopedAStatus VibratorOL::getCompositionSizeMax(int32_t* maxSize) {
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus VibratorOL::getSupportedPrimitives(std::vector<CompositePrimitive>* supported) {
+-    *supported =  {
+-        CompositePrimitive::NOOP,   CompositePrimitive::CLICK,
+-        CompositePrimitive::THUD,   CompositePrimitive::SPIN,
+-        CompositePrimitive::QUICK_RISE, CompositePrimitive::SLOW_RISE,
+-        CompositePrimitive::QUICK_FALL, CompositePrimitive::LIGHT_TICK,
+-        CompositePrimitive::LOW_TICK,
+-    };
+-    return ndk::ScopedAStatus::ok();
+-}
+-
++#ifndef USE_EFFECT_STREAM
+ static int getPrimitiveDurationFromSysfs(uint32_t primitive_id, int32_t* durationMs) {
+     int count = 0;
+     int fd = 0;
+     int ret = 0;
++    int saved_ret = 0;
+     /* the Max primitive id is 32767, so define the size of primitive_buf to 6 */
+     char primitive_buf[6];
+     /* the max primitive_duration is the max value of int32, so define the size to 10 */
+@@ -751,191 +1215,133 @@ static int getPrimitiveDurationFromSysfs(uint32_t primitive_id, int32_t* duratio
+         ALOGE("read primitive %d failed, errno = %d", primitive_id, errno);
+         goto close_fd;
+     }
++    ret = 0;
+ 
+     *durationMs = atoi(primitive_duration);
+     *durationMs /= 1000;
+ 
+ close_fd:
++    saved_ret = ret;
+     ret = TEMP_FAILURE_RETRY(close(fd));
+     if (ret < 0) {
+         ALOGE("close primitive duration device failed, errno = %d", errno);
+         return ret;
+     }
+ 
+-    return ret;
++    return saved_ret;
++}
++#endif
++
++ndk::ScopedAStatus VibratorOL::getSupportedPrimitives(std::vector<CompositePrimitive>* supported) {
++    if (ledVib.mDetected || !ff.mSupportEffects)
++        return ndk::ScopedAStatus::ok();
++
++    static const std::vector<CompositePrimitive> all_primitives = {
++        CompositePrimitive::NOOP,   CompositePrimitive::CLICK,
++        CompositePrimitive::THUD,   CompositePrimitive::SPIN,
++        CompositePrimitive::QUICK_RISE, CompositePrimitive::SLOW_RISE,
++        CompositePrimitive::QUICK_FALL, CompositePrimitive::LIGHT_TICK,
++        CompositePrimitive::LOW_TICK,
++    };
++
++    supported->clear();
++    for (auto p : all_primitives) {
++        if (p == CompositePrimitive::NOOP) {
++            supported->push_back(p);
++            continue;
++        }
++#ifdef USE_EFFECT_STREAM
++        const struct effect_stream *stream;
++        int32_t effectId  = static_cast<int32_t>(p) | PRIMITIVE_ID_MASK;
++
++        stream = get_effect_stream(effectId);
++        if (stream)
++            supported->push_back(p);
++#else
++        int32_t durationMs = 0;
++        int ret = getPrimitiveDurationFromSysfs(static_cast<uint32_t>(p), &durationMs);
++        if (ret >= 0)
++            supported->push_back(p);
++#endif
++    }
++
++    return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus VibratorOL::getPrimitiveDuration(CompositePrimitive primitive,
+                                                   int32_t* durationMs) {
+-    uint32_t primitive_id = static_cast<uint32_t>(primitive);
+-    int ret = 0;
++    if (ledVib.mDetected || !ff.mSupportEffects)
++        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++
++    if (primitive == CompositePrimitive::NOOP) {
++        *durationMs = 0;
++        return ndk::ScopedAStatus::ok();
++    }
+ 
++    uint32_t primitive_id = static_cast<uint32_t>(primitive);
+ #ifdef USE_EFFECT_STREAM
+-    primitive_id |= PRIMITIVE_ID_MASK ;
+-    const struct effect_stream *stream;
+-    stream = get_effect_stream(primitive_id);
+-    if (stream != NULL && stream->play_rate_hz != 0)
+-        *durationMs = ((stream->length * 1000) / stream->play_rate_hz) + 1;
++    primitive_id |= PRIMITIVE_ID_MASK;
++    const struct effect_stream *stream = get_effect_stream(primitive_id);
++    if (stream == NULL || stream->play_rate_hz == 0)
++        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ 
++    *durationMs = static_cast<int32_t>(streamDurationCeilMs(stream));
+     ALOGD("primitive-%d duration is %dms", primitive, *durationMs);
+     return ndk::ScopedAStatus::ok();
+-#endif
+-
++#else
+     /* For QMAA compliance */
+     if (!ff.isPresent()) {
+         *durationMs = 0; /* fake a constant duration for all primitives */
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+-    ret = getPrimitiveDurationFromSysfs(primitive_id, durationMs);
++    int ret = getPrimitiveDurationFromSysfs(primitive_id, durationMs);
+     if (ret < 0)
+         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ 
+     ALOGD("primitive-%d duration is %dms", primitive, *durationMs);
+ 
+     return ndk::ScopedAStatus::ok();
+-}
+-
+-void VibratorOL::composePlayThread(VibratorOL *vibrator,
+-                            const std::vector<CompositeEffect>& composite,
+-                            const std::shared_ptr<IVibratorCallback>& callback){
+-    struct epoll_event events;
+-    long playLengthMs = 0;
+-    int nfd = 0;
+-    int status = 0;
+-    int ret = 0;
+-
+-    ALOGD("start a new thread for composeEffect");
+-    for (auto& e : composite) {
+-        if (e.delayMs) {
+-            nfd = epoll_wait(vibrator->epollfd, &events, 1, e.delayMs);
+-            if ((nfd == -1) && (errno != EINTR)) {
+-                ALOGE("Failed to wait delayMs, error=%d", errno);
+-                break;
+-            }
+-
+-            if (nfd > 0) {
+-                /* It's supposed that STOP_COMPOSE command is received so quit the composition */
+-                ret = read(vibrator->pipefd[0], &status, sizeof(int));
+-                if (ret < 0) {
+-                    ALOGE("Failed to read stop status from pipe(delayMs), status = %d", status);
+-                    break;
+-                }
+-                if (status == STOP_COMPOSE)
+-                    break;
+-            }
+-        }
+-
+-        vibrator->ff.playPrimitive((static_cast<int>(e.primitive)), e.scale, &playLengthMs);
+-        nfd = epoll_wait(vibrator->epollfd, &events, 1, playLengthMs);
+-        if (nfd == -1 && (errno != EINTR)) {
+-            ALOGE("Failed to wait sleep playLengthMs, error=%d", errno);
+-            break;
+-        }
+-
+-        if (nfd > 0) {
+-            /* It's supposed that STOP_COMPOSE command is received so quit the composition */
+-            ret = read(vibrator->pipefd[0], &status, sizeof(int));
+-            if (ret < 0) {
+-                ALOGE("Failed to read stop status from pipe(playLengthMs), status = %d", status);
+-                break;
+-            }
+-            if (status == STOP_COMPOSE) {
+-
+-                /*
+-                 * There is a corner case that the off() command could be executed in
+-                 * main thread before the primitive play is triggered in the child thread,
+-                 * such as, when playing a very short primitive effect while the system is
+-                 * pretty busy (one example is enabling all kernel console log after executed
+-                 * "echo Y > /sys/module/printk/parameters/ignore_loglevel"), the child thread
+-                 * may not be able to schedule out for running before the main thread times out
+-                 * on the primitive duration and sent the off() command, there won't be any
+-                 * off() command coming again to stop the primitive effect after it's triggered.
+-                 *
+-                 * However, the primitive could be played out and stopped automatically but the
+-                 * haptics driver does expect an explicit off() command to restore HW/SW logic
+-                 * after that, so call it here. It would result a redundant off() command in
+-                 * normal case but it won't do any harm because it would be ignored and not sent
+-                 * to haptics driver because of an invalid mCurrAppId. It would also result in the
+-                 * primitive effect to stop immediately right after it's triggered in such
+-                 * corner case. But considering the main thread has stopped it before off() is
+-                 * called here, take this as a limitation and it is expected not playing the
+-                 * vibration out.
+-                 */
+-
+-                vibrator->ff.off();
+-                break;
+-            }
+-        }
+-    }
+-
+-    ALOGD("Notifying composite complete, playlength= %ld", playLengthMs);
+-    if (callback)
+-        callback->onComplete();
+-
+-    vibrator->inComposition = false;
++#endif
+ }
+ 
+ ndk::ScopedAStatus VibratorOL::compose(const std::vector<CompositeEffect>& composite,
+                                      const std::shared_ptr<IVibratorCallback>& callback) {
+-    int status, nfd = 0, durationMs = 0, timeoutMs = 0;
+-    struct epoll_event events;
++    if (ledVib.mDetected || !ff.mSupportEffects)
++        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ 
+-    if (composite.size() > ComposeSizeMax) {
++    if (composite.empty() || composite.size() > ComposeSizeMax) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+ 
+     std::vector<CompositePrimitive> supported;
+     getSupportedPrimitives(&supported);
+ 
+-    for (auto& e : composite) {
+-        if (e.delayMs > ComposeDelayMaxMs) {
++    for (const auto& e : composite) {
++        if (e.delayMs < 0 || e.delayMs > ComposeDelayMaxMs) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+         }
+-        if (e.scale < 0.0f || e.scale > 1.0f) {
++        if (!(e.scale >= 0.0f && e.scale <= 1.0f)) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+         }
+         if (std::find(supported.begin(), supported.end(), e.primitive) == supported.end()) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+         }
+-
+-        getPrimitiveDuration(e.primitive, &durationMs);
+-        timeoutMs += durationMs + e.delayMs;
+     }
+ 
+-    /*
+-     * wait for 2 times of the play length timeout to make sure last play has been
+-     * terminated successfully.
+-     */
+-    timeoutMs = (timeoutMs + 10) * 2;
+-    /* Stop previous composition if it has not yet been completed */
+-    if (inComposition) {
+-        ALOGD("Last composePlayThread has not done yet, stop it manually");
+-        off();
+-
+-        while (inComposition && timeoutMs--)
+-            usleep(1000);
+-
+-        if (timeoutMs == 0) {
+-            ALOGE("wait for last composePlayThread done timeout");
+-            return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
+-        }
++    {
++        std::lock_guard<std::mutex> lk(mWorkMtx);
++        const uint64_t gen = ++mActiveGen;
++        mJob = {};
++        ff.off(gen);
++
++        mJob.type = WorkerJobType::COMPOSE;
++        mJob.gen = gen;
++        mJob.eraseOnComplete = true;
++        mJob.composite = composite;
++        mJob.callback = callback;
+     }
+-
+-    /* Read the pipe again to remove any stale data before triggering a new play */
+-    nfd = epoll_wait(epollfd, &events, 1, 0);
+-    if (nfd == -1 && (errno != EINTR)) {
+-        ALOGE("Failed to wait sleep playLengthMs, error=%d", errno);
+-        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
+-    }
+-    if (nfd > 0) {
+-        ALOGD("A stale event is cached in the pipe, remove it");
+-        read(pipefd[0], &status, sizeof(int));
+-    }
+-
+-    inComposition = true;
+-    composeThread = std::thread(composePlayThread, this, composite, callback);
+-    composeThread.detach();
++    mWorkCv.notify_one();
+ 
+     ALOGD("trigger composition successfully");
+     return ndk::ScopedAStatus::ok();
+@@ -954,8 +1360,12 @@ ndk::ScopedAStatus VibratorOL::alwaysOnDisable(int32_t id __unused) {
+     return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ }
+ 
+-ndk::ScopedAStatus VibratorOL::getResonantFrequency(float *resonantFreqHz __unused) {
+-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
++ndk::ScopedAStatus VibratorOL::getResonantFrequency(float *resonantFreqHz) {
++    if (ledVib.mDetected || !ff.isPresent())
++        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
++
++    *resonantFreqHz = mResonantFreqHz;
++    return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus VibratorOL::getQFactor(float *qFactor __unused) {
+diff --git a/aidl/VibratorOL/Vibrator.h b/aidl/VibratorOL/Vibrator.h
+index 0d45ff9..744d34e 100644
+--- a/aidl/VibratorOL/Vibrator.h
++++ b/aidl/VibratorOL/Vibrator.h
+@@ -34,8 +34,15 @@
+ #pragma once
+ 
+ #include <aidl/android/hardware/vibrator/BnVibrator.h>
+-#include <thread>
++#include <condition_variable>
++#include <cstdint>
+ #include <mutex>
++#include <thread>
++#include <vector>
++
++#ifdef USE_EFFECT_STREAM
++#include "effect.h"
++#endif
+ 
+ namespace aidl {
+ namespace android {
+@@ -69,10 +76,16 @@ private:
+ class InputFFDevice {
+ public:
+     InputFFDevice();
+-    int playEffect(int effectId, EffectStrength es, long *playLengthMs);
+-    int playPrimitive(int primitiveId, float amplitude, long *playLengthMs);
+-    int on(int32_t timeoutMs);
+-    int off();
++    ~InputFFDevice();
++    int playEffect(int effectId, EffectStrength es, uint64_t playGen, long *playLengthMs);
++    int playPrimitive(int primitiveId, float amplitude, uint64_t playGen, long *playLengthMs);
++#ifdef USE_EFFECT_STREAM
++    int playCustomStream(const struct effect_stream *stream, int16_t magnitude, uint64_t playGen,
++                         long *playLengthMs);
++#endif
++    int on(int32_t timeoutMs, uint64_t playGen);
++    int off(uint64_t playGen);
++    void eraseIfGen(uint64_t playGen);
+     int setAmplitude(uint8_t amplitude);
+     bool isPresent();
+     bool mSupportGain;
+@@ -81,10 +94,12 @@ public:
+     bool mInExternalControl;
+ 
+ private:
+-    int play(int effectId, uint32_t timeoutMs, long *playLengthMs);
++    int play(int effectId, uint32_t timeoutMs, int16_t magnitude, uint64_t playGen,
++             long *playLengthMs);
+     int mVibraFd;
+     int16_t mCurrAppId;
+     int16_t mCurrMagnitude;
++    uint64_t mCurrPlayGen;
+     std::mutex mtx;
+ };
+ 
+@@ -94,6 +109,7 @@ public:
+     int on(int32_t timeoutMs);
+     int off();
+     bool mDetected;
++    bool mIsLdo;
+ private:
+     int write_value(const char *file, const char *value);
+ };
+@@ -139,13 +155,31 @@ public:
+     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle> &composite,
+                                const std::shared_ptr<IVibratorCallback> &callback) override;
+ private:
+-    static void composePlayThread(VibratorOL *vibrator,
+-                        const std::vector<CompositeEffect>& composite,
+-                        const std::shared_ptr<IVibratorCallback>& callback);
+-    std::thread composeThread;
+-    int epollfd;
+-    int pipefd[2];
+-    std::atomic<bool> inComposition;
++    enum class WorkerJobType {
++        NONE,
++        WAIT_SINGLE,
++        COMPOSE,
++    };
++
++    struct WorkerJob {
++        WorkerJobType type = WorkerJobType::NONE;
++        uint64_t gen = 0;
++        int32_t durationMs = 0;
++        bool eraseOnComplete = false;
++        std::vector<CompositeEffect> composite;
++        std::shared_ptr<IVibratorCallback> callback;
++    };
++
++    void workerLoop();
++    static float readResonantFrequencyHz();
++
++    float mResonantFreqHz;
++    std::mutex mWorkMtx;
++    std::condition_variable mWorkCv;
++    std::thread mWorkerThread;
++    uint64_t mActiveGen;
++    bool mShutdown;
++    WorkerJob mJob;
+ };
+ 
+ }  // namespace vibrator
+diff --git a/aidl/VibratorOL/VibratorOffload.cpp b/aidl/VibratorOL/VibratorOffload.cpp
+index e205576..cf80bac 100644
+--- a/aidl/VibratorOL/VibratorOffload.cpp
++++ b/aidl/VibratorOL/VibratorOffload.cpp
+@@ -27,7 +27,7 @@
+  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  *
+  * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
+- * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
++ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  * SPDX-License-Identifier: BSD-3-Clause-Clear
+  */
+ 
+@@ -49,10 +49,6 @@
+ #include "Vibrator.h"
+ #include "VibratorPatterns.h"
+ 
+-extern "C" {
+-#include "libsoc_helper.h"
+-}
+-
+ namespace aidl {
+ namespace android {
+ namespace hardware {
+@@ -100,7 +96,7 @@ void PatternOffload::SSREventListener(void)
+     }
+ 
+     while ((n = uevent_kernel_multicast_recv(device_fd, msg, UEVENT_MSG_LEN)) > 0) {
+-         if (n <= 0 || n >= UEVENT_MSG_LEN) {
++         if (n <= 0 || n > UEVENT_MSG_LEN) {
+             ALOGE("Message length %d is not correct\n", n);
+             continue;
+          }
+@@ -153,17 +149,17 @@ void PatternOffload::SendPatterns()
+         return;
+ 
+     rc = get_pattern_data(&data, &len);
+-    if (rc < 0 || !data)
++    if (rc < 0)
+         return;
+ 
+     /* Send pattern data */
+     rc = sendData(data, len);
+     if (rc < 0)
+-        return;
++        ALOGE("pattern offloaded failed\n");
++    else
++        ALOGI("Patterns offloaded successfully\n");
+ 
+     free_pattern_mem(data);
+-
+-    ALOGI("Patterns offloaded successfully\n");
+ }
+ 
+ int PatternOffload::sendData(uint8_t *data, int len)
+diff --git a/aidl/VibratorSelector/VibratorSelector.cpp b/aidl/VibratorSelector/VibratorSelector.cpp
+index 5144652..e1f8a4b 100644
+--- a/aidl/VibratorSelector/VibratorSelector.cpp
++++ b/aidl/VibratorSelector/VibratorSelector.cpp
+@@ -196,28 +196,33 @@ void VibratorSelector::process_xml_info(haptics_policy_xml_data *data,
+     }
+ 
+     if (data->hapticstag == TAG_HAPTICS_PERFORM_API) {
+-       if (!strcmp(tag_name, "effect_id")) {
+-            int j = 0;
+-            int data_len = strlen(data->data_buf);
+-            while (j < data_len) {
+-                effectIDPerformConfig.push_back(atoi(&data->data_buf[j]));
+-                for (; j < data_len; j++) {
+-                    if (data->data_buf[j] == ',') {
+-                        j = j + 1;
+-                        break;
++        if (!strcmp(tag_name, "effect_id")) {
++            std::string effect_ids_str(data->data_buf);
++            if (effect_ids_str == "-1") {
++                effectIDPerformConfig.push_back(-1);
++                ALOGI("Effect ID: -1, defaulting to OL for all effects");
++            } else {
++                int j = 0;
++                int data_len = strlen(data->data_buf);
++                while (j < data_len) {
++                    effectIDPerformConfig.push_back(atoi(&data->data_buf[j]));
++                    for (; j < data_len; j++) {
++                        if (data->data_buf[j] == ',') {
++                            j = j + 1;
++                            break;
++                        }
+                     }
+                 }
+-            }
+ 
+-            for (int i = 0; i < effectIDPerformConfig.size(); i++) {
+-                ALOGI("Effect ID: %d", effectIDPerformConfig[i]);
++                for (int i = 0; i < effectIDPerformConfig.size(); i++) {
++                    ALOGI("Effect ID: %d", effectIDPerformConfig[i]);
++                }
+             }
+-       }
++        }
+     }
+ 
+     if (data->hapticstag == TAG_HAPTICS_COMPOSE_API) {
+         if (!strcmp(tag_name, "SupportCompose")) {
+-		ALOGE("support value for Composition: %s", data->data_buf);
+             if (strstr(data->data_buf, "False")) {
+                 vibForComposition = VIB_TYPE_CL;
+             } else {
+@@ -250,14 +255,16 @@ vibrator_type VibratorSelector::getVibForOnApi(int32_t timeout)
+ 
+ vibrator_type VibratorSelector::getVibForPerformApi(int effect_id)
+ {
+-    vibrator_type vibType = VIB_TYPE_OL;
++    if (!effectIDPerformConfig.empty() && effectIDPerformConfig[0] == -1) {
++        return VIB_TYPE_OL;
++    }
+ 
+     if (std::find(effectIDPerformConfig.begin(), effectIDPerformConfig.end(),
+         effect_id) == effectIDPerformConfig.end()) {
+-            vibType = VIB_TYPE_CL;
++        return VIB_TYPE_CL;
+     }
+ 
+-    return vibType;
++    return VIB_TYPE_OL;
+ }
+ 
+ vibrator_type VibratorSelector::getVibForComposeApi()
+diff --git a/aidl/service.cpp b/aidl/service.cpp
+index 4fe3118..eeb9eb9 100644
+--- a/aidl/service.cpp
++++ b/aidl/service.cpp
+@@ -25,6 +25,10 @@
+  * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+  * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ *
++ * ​​​​​Changes from Qualcomm Technologies, Inc. are provided under the following license:
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ * SPDX-License-Identifier: BSD-3-Clause-Clear
+  */
+ 
+ #define LOG_TAG "vendor.qti.hardware.vibrator.service"
+@@ -39,6 +43,8 @@ using aidl::android::hardware::vibrator::Vibrator;
+ 
+ int main() {
+     ABinderProcess_setThreadPoolMaxThreadCount(0);
++    ABinderProcess_startThreadPool();
++
+     std::shared_ptr<Vibrator> vib = ndk::SharedRefBase::make<Vibrator>();
+ 
+     const std::string instance = std::string() + Vibrator::descriptor + "/default";
+diff --git a/aidl/vendor.qti.hardware.vibrator.service.rc b/aidl/vendor.qti.hardware.vibrator.service.rc
+index 86f0aa6..f2b81bd 100644
+--- a/aidl/vendor.qti.hardware.vibrator.service.rc
++++ b/aidl/vendor.qti.hardware.vibrator.service.rc
+@@ -1,7 +1,8 @@
+ service vendor.qti.vibrator /vendor/bin/hw/vendor.qti.hardware.vibrator.service
+     class hal
+     user system
+-    group system input
++    group system input wakelock
++    capabilities BLOCK_SUSPEND
+ 
+-on late-init
++on post-fs-data
+     write /sys/class/leds/vibrator/trigger "transient"
+diff --git a/effect/Android.bp b/effect/Android.bp
+index 145c469..7e0ff30 100644
+--- a/effect/Android.bp
++++ b/effect/Android.bp
+@@ -1,6 +1,12 @@
+ Common_CFlags = ["-Wall"]
+ Common_CFlags += ["-Werror"]
+ 
++cc_library_headers {
++    name: "libqtivibratoreffect_headers",
++    vendor: true,
++    export_include_dirs: ["."],
++}
++
+ cc_library_shared {
+     name: "libqtivibratoreffect",
+     vendor: true,
+@@ -12,7 +18,6 @@ cc_library_shared {
+         "libcutils",
+         "libutils",
+     ],
+-    export_include_dirs: ["."]
+ }
+ 
+ cc_library_shared {
+@@ -26,5 +31,4 @@ cc_library_shared {
+         "libcutils",
+         "libutils",
+     ],
+-    export_include_dirs: ["."]
+ }
+diff --git a/effect/effect.cpp b/effect/effect.cpp
+index 3ddf50e..3fcdfe2 100644
+--- a/effect/effect.cpp
++++ b/effect/effect.cpp
+@@ -75,39 +75,39 @@ static const int8_t primitive_2[] = {
+ static const struct effect_stream effects[] = {
+     {
+         .effect_id = 0,
+-        .data = effect_0,
+         .length = ARRAY_SIZE(effect_0),
+         .play_rate_hz = 8000,
++        .data = effect_0,
+     },
+ 
+     {
+         .effect_id = 1,
+-        .data = effect_1,
+         .length = ARRAY_SIZE(effect_1),
+         .play_rate_hz = 8000,
++        .data = effect_1,
+     },
+ };
+ 
+ static const struct effect_stream primitives[] = {
+     {
+         .effect_id = 0,
+-        .data = primitive_0,
+         .length = ARRAY_SIZE(primitive_0),
+         .play_rate_hz = 8000,
++        .data = primitive_0,
+     },
+ 
+     {
+         .effect_id = 1,
+-        .data = primitive_1,
+         .length = ARRAY_SIZE(primitive_1),
+         .play_rate_hz = 8000,
++        .data = primitive_1,
+     },
+ 
+     {
+         .effect_id = 2,
+-        .data = primitive_2,
+         .length = ARRAY_SIZE(primitive_2),
+         .play_rate_hz = 8000,
++        .data = primitive_2,
+     },
+ };
+ 
+diff --git a/excluded-input-devices.xml b/excluded-input-devices.xml
+index cc22d2a..3fa6108 100755
+--- a/excluded-input-devices.xml
++++ b/excluded-input-devices.xml
+@@ -28,4 +28,13 @@
+ <devices>
+     <device name="qti-haptics"/>
+     <device name="qcom-hv-haptics"/>
++    <device name="aw-haptic-hv"/>
++    <device name="aw8624_haptic"/>
++    <device name="aw8695_haptic"/>
++    <device name="aw8697_haptic"/>
++    <device name="awinic_haptic"/>
++    <device name="drv260x:haptics"/>
++    <device name="drv2624:haptics"/>
++    <device name="haptic_rt"/>
++    <device name="si_haptic"/>
+ </devices>

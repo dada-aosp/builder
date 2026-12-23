@@ -1,0 +1,38 @@
+From e9bfba0da62e3cc124e176ebe2b7f3573587e5bb Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 10:04:56 +0800
+Subject: [PATCH] thermal-hal: Use xo-therm and hysteresis-safe chassis
+ thresholds for sun target
+
+---
+ thermalConfig.cpp | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/thermalConfig.cpp b/thermalConfig.cpp
+index 504546a..3f410d1 100644
+--- a/thermalConfig.cpp
++++ b/thermalConfig.cpp
+@@ -1780,14 +1780,14 @@ namespace thermal {
+ 		},
+ 		{
+ 			TemperatureType::SKIN,
+-			{ "sys-therm-2" },
++			{ "xo-therm" },
+ 			"skin",
+ 			{
+-			[LIGHT] = 48000,
+-			[MODERATE] = 49000,
+-			[SEVERE] = 50000,
+-			[CRITICAL] = 60000,
+-			[EMERGENCY] = 61000,
++			[LIGHT] = 41000,
++			[MODERATE] = 44000,
++			[SEVERE] = 48000,
++			[CRITICAL] = 53000,
++			[EMERGENCY] = 58000,
+ 			[SHUTDOWN] = 90000,
+ 			},
+ 			true,
+-- 
+2.53.0
+

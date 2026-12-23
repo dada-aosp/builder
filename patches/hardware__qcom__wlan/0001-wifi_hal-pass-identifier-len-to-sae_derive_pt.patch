@@ -1,0 +1,17 @@
+From: dada-aosp <dada-aosp@users.noreply.github.com>
+Subject: [PATCH] wifi_hal: pass identifier length to sae_derive_pt for Android 17 wpa_supplicant
+
+diff --git a/qcwcn/wifi_hal/nan_pairing.cpp b/qcwcn/wifi_hal/nan_pairing.cpp
+index 32357d7..db4b4b3 100644
+--- a/qcwcn/wifi_hal/nan_pairing.cpp
++++ b/qcwcn/wifi_hal/nan_pairing.cpp
+@@ -2730,7 +2730,8 @@ void nan_pairing_set_password(struct nan_pairing_peer_info *peer, u8 *passphrase
+             len + 1);
+     pt = sae_derive_pt(NULL, pairing_ssid, pairing_ssid_len,
+                        (const u8 *)passphrase, len,
+-                       peer->sae_password_id);
++                       reinterpret_cast<const u8 *>(peer->sae_password_id),
++                       peer->sae_password_id ? strlen(peer->sae_password_id) : 0);
+     pasn_set_pt(peer->pasn, pt);
+     /* Set passpharse for Pairing Responder to validate PASN auth1 frame*/
+     pasn_set_password(peer->pasn, peer->passphrase);

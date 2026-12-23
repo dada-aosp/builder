@@ -1,0 +1,38 @@
+From 175598a20b4a0134c0157a149cf458b076225b77 Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 21:20:15 +0800
+Subject: [PATCH 2/2] vibrator: Drop duplicate mSupportGain check and guard
+ null pattern data
+
+---
+ aidl/VibratorOL/Vibrator.cpp        | 3 ---
+ aidl/VibratorOL/VibratorOffload.cpp | 2 +-
+ 2 files changed, 1 insertion(+), 4 deletions(-)
+
+diff --git a/aidl/VibratorOL/Vibrator.cpp b/aidl/VibratorOL/Vibrator.cpp
+index 1ca076d..db50b60 100644
+--- a/aidl/VibratorOL/Vibrator.cpp
++++ b/aidl/VibratorOL/Vibrator.cpp
+@@ -1125,9 +1125,6 @@ ndk::ScopedAStatus VibratorOL::setAmplitude(float amplitude) {
+     if (ledVib.mDetected || !ff.mSupportGain)
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ 
+-    if (!ff.mSupportGain)
+-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+-
+     ALOGD("Vibrator set amplitude: %f", amplitude);
+ 
+     if (!(amplitude > 0.0f && amplitude <= 1.0f))
+diff --git a/aidl/VibratorOL/VibratorOffload.cpp b/aidl/VibratorOL/VibratorOffload.cpp
+index cf80bac..0574d1b 100644
+--- a/aidl/VibratorOL/VibratorOffload.cpp
++++ b/aidl/VibratorOL/VibratorOffload.cpp
+@@ -149,7 +149,7 @@ void PatternOffload::SendPatterns()
+         return;
+ 
+     rc = get_pattern_data(&data, &len);
+-    if (rc < 0)
++    if (rc < 0 || !data)
+         return;
+ 
+     /* Send pattern data */

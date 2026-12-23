@@ -1,0 +1,49 @@
+From 9c7190ee69c54643faa7566470eb937d91c2dd11 Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 21:22:22 +0800
+Subject: [PATCH 4/4] sdm: Map Xiaomi calibrated sRGB/P3 to COLORIMETRIC and
+ promote standard_* to ENHANCE
+
+---
+ sdmclient/sdm_color_mode_stc.cpp | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/sdmclient/sdm_color_mode_stc.cpp b/sdmclient/sdm_color_mode_stc.cpp
+index 2ac6476..e2f81b3 100644
+--- a/sdmclient/sdm_color_mode_stc.cpp
++++ b/sdmclient/sdm_color_mode_stc.cpp
+@@ -142,6 +142,34 @@ void SDMColorModeStc::PopulateColorModes() {
+             render_intent, dynamic_range);
+     }
+   }
++
++  // Xiaomi SM8750 QDCM stores wide-gamut P3 under standard_srgb/standard_p3 (COLORIMETRIC)
++  // and true D65 calibrated sRGB/DCI-P3 under vendor intents 267/268 while omitting ENHANCE.
++  // Promote wide-gamut standard_* to ENHANCE (Adaptive) and bind COLORIMETRIC SDR to 267/268.
++  const auto kXiaomiExpertSrgb = static_cast<SDMRenderIntent>(267);
++  const auto kXiaomiExpertP3 = static_cast<SDMRenderIntent>(268);
++  auto srgb_it = color_mode_map_.find(SDMColorMode::COLOR_MODE_SRGB);
++  auto p3_it = color_mode_map_.find(SDMColorMode::COLOR_MODE_DISPLAY_P3);
++  if (srgb_it != color_mode_map_.end() && p3_it != color_mode_map_.end()) {
++    auto &srgb_map = srgb_it->second;
++    auto &p3_map = p3_it->second;
++    if (srgb_map.find(SDMRenderIntent::ENHANCE) == srgb_map.end() &&
++        p3_map.find(SDMRenderIntent::ENHANCE) == p3_map.end() &&
++        srgb_map.find(SDMRenderIntent::COLORIMETRIC) != srgb_map.end() &&
++        p3_map.find(SDMRenderIntent::COLORIMETRIC) != p3_map.end() &&
++        srgb_map.find(kXiaomiExpertSrgb) != srgb_map.end() &&
++        srgb_map[kXiaomiExpertSrgb].find(kSdrType) != srgb_map[kXiaomiExpertSrgb].end() &&
++        p3_map.find(kXiaomiExpertP3) != p3_map.end() &&
++        p3_map[kXiaomiExpertP3].find(kSdrType) != p3_map[kXiaomiExpertP3].end()) {
++      srgb_map[SDMRenderIntent::ENHANCE] = srgb_map[SDMRenderIntent::COLORIMETRIC];
++      p3_map[SDMRenderIntent::ENHANCE] = p3_map[SDMRenderIntent::COLORIMETRIC];
++      srgb_map[SDMRenderIntent::COLORIMETRIC][kSdrType] =
++          srgb_map[kXiaomiExpertSrgb][kSdrType];
++      p3_map[SDMRenderIntent::COLORIMETRIC][kSdrType] =
++          p3_map[kXiaomiExpertP3][kSdrType];
++      DLOGI("Mapped Xiaomi calibrated sRGB(267)/DCI-P3(268) to COLORIMETRIC and promoted standard_* to ENHANCE");
++    }
++  }
+ }
+ 
+ int32_t

@@ -1,0 +1,188 @@
+From 851d852ea39f247745878c9534af198c0e920efa Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 00:00:00 +0800
+Subject: [PATCH] display: Add Xiaomi RGB notifier, tenth-mm panel flags, and
+ HighPerformance composer
+
+---
+ Android.bp                                    |  8 +++
+ composer/Android.bp                           |  2 +-
+ ...r.qti.hardware.display.composer-service.rc |  1 +
+ hwfence_client/Android.bp                     | 54 -------------------
+ libubwcp/Android.bp                           |  5 ++
+ libubwcp/UBWCPLib.h                           | 30 +++++++++++
+ qmaa/Android.bp                               |  6 +--
+ 7 files changed, 46 insertions(+), 60 deletions(-)
+ delete mode 100644 hwfence_client/Android.bp
+ create mode 100644 libubwcp/Android.bp
+ create mode 100644 libubwcp/UBWCPLib.h
+
+diff --git a/Android.bp b/Android.bp
+index 8ba1c9a..e7c847e 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -7,6 +7,8 @@ soong_config_module_type {
+         "headless",
+         "llvmsa",
+         "gralloc4",
++        "xiaomi_rgb_notifier",
++        "panel_dimensions_in_tenth_mm",
+         "default",
+         "var3",
+         "llvmcov",
+@@ -150,6 +152,12 @@ qtidisplay_cc_defaults {
+         neo: {
+             cflags: ["-DTARGET_INCLUDES_NEO"],
+         },
++        xiaomi_rgb_notifier: {
++            cflags: ["-DXIAOMI_RGB_NOTIFIER"],
++        },
++        panel_dimensions_in_tenth_mm: {
++            cflags: ["-DPANEL_DIMENSIONS_IN_TENTH_MM"],
++        },
+         var3 : {
+             enabled: false,
+             conditions_default: {
+diff --git a/composer/Android.bp b/composer/Android.bp
+index 9df4a79..0558276 100644
+--- a/composer/Android.bp
++++ b/composer/Android.bp
+@@ -62,7 +62,7 @@ cc_defaults {
+         "libbinder_ndk",
+         "android.hardware.common-V2-ndk",
+         "vendor.qti.hardware.display.config-V12-ndk",
+-        "vendor.qti.hardware.display.composer3-V1-ndk",
++        "vendor.qti.hardware.display.composer3-V3-ndk",
+         "vendor.qti.hardware.display.demura-V1-ndk",
+         "libgrallocutils",
+         "libtinyxml2",
+diff --git a/composer/vendor.qti.hardware.display.composer-service.rc b/composer/vendor.qti.hardware.display.composer-service.rc
+index 96e080d..0e462df 100644
+--- a/composer/vendor.qti.hardware.display.composer-service.rc
++++ b/composer/vendor.qti.hardware.display.composer-service.rc
+@@ -6,3 +6,4 @@ service vendor.qti.hardware.display.composer /vendor/bin/hw/vendor.qti.hardware.
+     onrestart restart surfaceflinger
+     socket pps stream 0660 system system
+     writepid /dev/cpuset/system-background/tasks
++    task_profiles HighPerformance
+diff --git a/hwfence_client/Android.bp b/hwfence_client/Android.bp
+deleted file mode 100644
+index 6e4c6dd..0000000
+--- a/hwfence_client/Android.bp
++++ /dev/null
+@@ -1,54 +0,0 @@
+-soong_config_module_type {
+-    name: "conditional_cc_library_shared",
+-    module_type: "cc_library_shared",
+-    config_namespace: "qtidisplay",
+-    bool_variables: ["neo"],
+-    properties: ["enabled"],
+-}
+-
+-cc_library_headers {
+-    name: "libhwfenceclient_headers",
+-    vendor_available: true,
+-    export_include_dirs: ["."],
+-}
+-
+-conditional_cc_library_shared {
+-    name: "libhwfenceclient",
+-    enabled: true,
+-    sanitize: {
+-        integer_overflow: true,
+-    },
+-
+-    vendor: true,
+-
+-    header_libs: [
+-        "libhwfenceclient_headers",
+-        "qti_kernel_headers",
+-        "common_interface_headers",
+-        "qti_synx_kernel_headers",
+-        "qti_display_kernel_headers",
+-        "vendor_common_inc",
+-        "device_kernel_headers",
+-    ],
+-
+-    srcs: [
+-        "hwfence_client.cpp",
+-    ],
+-
+-    shared_libs: [
+-          "libdisplaydebug",
+-          "libsync",
+-          "libos",
+-    ],
+-
+-    cflags: [
+-        "-DLOG_TAG=\"libhwfenceclient\"",
+-        "-Wno-sign-conversion",
+-    ],
+-
+-    soong_config_variables: {
+-        neo: {
+-            enabled: false,
+-        },
+-    },
+-}
+diff --git a/libubwcp/Android.bp b/libubwcp/Android.bp
+new file mode 100644
+index 0000000..e3bd98a
+--- /dev/null
++++ b/libubwcp/Android.bp
+@@ -0,0 +1,5 @@
++cc_library_headers {
++    name: "libubwcp_headers",
++    vendor: true,
++    export_include_dirs: ["."],
++}
+diff --git a/libubwcp/UBWCPLib.h b/libubwcp/UBWCPLib.h
+new file mode 100644
+index 0000000..e20dd78
+--- /dev/null
++++ b/libubwcp/UBWCPLib.h
+@@ -0,0 +1,30 @@
++#ifndef UBWCPLIB_H
++#define UBWCPLIB_H
++
++typedef enum {
++    UBWCPLib_RGBA8888 = 0,
++    UBWCPLib_NV12,
++    UBWCPLib_TP10,
++    UBWCPLib_P010,
++    UBWCPLib_RGB,
++    UBWCPLib_YUV,
++    UBWCPLib_UNKNOWN,
++    UBWCPLib_NUM_FORMATS
++} UBWCPLib_Image_Format;
++
++typedef struct {
++    unsigned int width;
++    unsigned int height;
++    unsigned int stride;
++    UBWCPLib_Image_Format image_format;
++    unsigned int scanlines;
++    unsigned int planar_padding;
++} UBWCPLib_buf_attrs;
++
++int LINK_UBWCPLib_get_stride_alignment(void *context, UBWCPLib_Image_Format format, size_t *stride);
++int LINK_UBWCPLib_validate_stride(void *context, unsigned int width, UBWCPLib_Image_Format format, unsigned int height);
++int LINK_UBWCPLib_set_buf_attrs(void *context, unsigned int width, UBWCPLib_buf_attrs *attrs);
++void* LINK_UBWCPLib_create_session();
++void LINK_UBWCPLib_destroy_session(void *session);
++
++#endif // UBWCPLIB_H
+diff --git a/qmaa/Android.bp b/qmaa/Android.bp
+index 19f38ea..0780fb7 100644
+--- a/qmaa/Android.bp
++++ b/qmaa/Android.bp
+@@ -1,8 +1,4 @@
+-soong_namespace {
+-    imports: [
+-        "hardware/qcom/display",
+-    ],
+-}
++soong_namespace {}
+ composer_srcs = ["*.cpp"]
+ 
+ 

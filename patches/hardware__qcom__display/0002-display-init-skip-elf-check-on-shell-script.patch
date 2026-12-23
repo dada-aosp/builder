@@ -1,0 +1,14 @@
+From: dada-aosp <dada-aosp@users.noreply.github.com>
+Subject: [PATCH] display: skip ELF check for init.qti.display_boot.sh prebuilt shell script
+
+diff --git a/init/Android.bp b/init/Android.bp
+index f933b23..ef2824e 100644
+--- a/init/Android.bp
++++ b/init/Android.bp
+@@ -6,5 +6,6 @@ cc_prebuilt_binary {
+     },
+     device_supported: true,
+     srcs: ["init.qti.display_boot.sh"],
++    check_elf_files: false,
+     init_rc: ["init.qti.display_boot.rc"],
+ }

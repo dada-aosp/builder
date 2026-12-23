@@ -1,0 +1,47 @@
+From 590c8494e745b4446f48bcf63f5fd7b960335100 Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 21:20:15 +0800
+Subject: [PATCH 3/3] Settings: Cancel pending face preview reveal callback on
+ pause
+
+---
+ .../settings/biometrics/face/FaceEnrollPreviewFragment.java  | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java b/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
+index fe802fd..e65097b 100644
+--- a/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
++++ b/src/com/android/settings/biometrics/face/FaceEnrollPreviewFragment.java
+@@ -75,6 +75,7 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+     private SurfaceView mSurfaceView;
+     private Runnable mSurfaceReadyListener;
+     private boolean mPreviewRevealed;
++    private final Runnable mRevealSurfaceRunnable = this::revealSurface;
+ 
+     private final SurfaceHolder.Callback mSurfaceHolderCallback = new SurfaceHolder.Callback() {
+         @Override
+@@ -228,7 +229,7 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+         if (mHalOwnsCamera && mSurfaceView != null) {
+             getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+             mTextureView.setVisibility(View.GONE);
+-            mSurfaceView.postDelayed(this::revealSurface, PREVIEW_REVEAL_FALLBACK_MS);
++            mSurfaceView.postDelayed(mRevealSurfaceRunnable, PREVIEW_REVEAL_FALLBACK_MS);
+             mSurfaceView.getHolder().setFixedSize(
+                     getResources().getInteger(R.integer.face_preview_width),
+                     getResources().getInteger(R.integer.face_preview_height));
+@@ -242,6 +243,7 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+         if (!mHalOwnsCamera || mSurfaceView == null || mPreviewRevealed) {
+             return;
+         }
++        mSurfaceView.removeCallbacks(mRevealSurfaceRunnable);
+         mPreviewRevealed = true;
+         mSurfaceView.setVisibility(View.VISIBLE);
+     }
+@@ -294,6 +296,7 @@ public class FaceEnrollPreviewFragment extends InstrumentedPreferenceFragment
+     public void onPause() {
+         super.onPause();
+         if (mHalOwnsCamera && mSurfaceView != null) {
++            mSurfaceView.removeCallbacks(mRevealSurfaceRunnable);
+             mSurfaceView.getHolder().removeCallback(mSurfaceHolderCallback);
+             mPreviewSurface = null;
+             return;

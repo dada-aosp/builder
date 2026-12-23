@@ -1,0 +1,101 @@
+From 37da686ca7164bab37a671c8bf519e9d38455465 Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 00:00:00 +0800
+Subject: [PATCH] crosvm-gunyah: Disable unused qvirtservice blueprints missing
+ proprietary AIDL
+
+---
+ qvirtservice/Android.bp             | 65 -----------------------------
+ qvirtservice/test_client/Android.bp | 11 -----
+ 2 files changed, 76 deletions(-)
+ delete mode 100644 qvirtservice/Android.bp
+ delete mode 100644 qvirtservice/test_client/Android.bp
+
+diff --git a/qvirtservice/Android.bp b/qvirtservice/Android.bp
+deleted file mode 100644
+index aa32c69..0000000
+--- a/qvirtservice/Android.bp
++++ /dev/null
+@@ -1,65 +0,0 @@
+-cc_binary{
+-    name: "vendor.qti.qvirt-service",
+-    init_rc: ["vendor.qti.qvirt-service.rc"],
+-    product_specific: true,
+-    srcs: [
+-        "src/VirtualizationService.cpp",
+-        "src/VirtualMachine.cpp",
+-        "src/main.cpp",
+-    ],
+-    vintf_fragments: ["vendor.qti.qvirt-service.xml"],
+-    shared_libs: [
+-        "libbase",
+-        "liblog",
+-        "libjsoncpp",
+-        "libcutils",
+-        "libbinder_ndk",
+-        "vendor.qti.qvirt-V1-ndk",
+-    ],
+-
+-}
+-
+-rust_bindgen {
+-    name: "libuevent_bindgen",
+-    wrapper_src: "rs_src/bindgen/uevent.h",
+-    crate_name: "uevent_bindgen",
+-    source_stem: "bindings",
+-    header_libs: ["libcutils_headers"],
+-    bindgen_flags: [
+-        "--allowlist-function", "uevent_open_socket",
+-        "--allowlist-function", "uevent_kernel_multicast_recv",
+-    ],
+-    product_available: true,
+-}
+-
+-rust_binary {
+-    name: "vendor.qti.qvirt-service_rs",
+-    product_specific: true,
+-    prefer_rlib: true,
+-    srcs: [
+-        "rs_src/main.rs",
+-    ],
+-    vintf_fragments: ["vendor.qti.qvirt-service.xml"],
+-    init_rc: ["vendor.qti.qvirt-service_rs.rc"],
+-    rustlibs: [
+-        "liblogger",
+-        "liblog_rust",
+-        "libbinder_rs",
+-        "libnix",
+-        "libserde",
+-        "libserde_json",
+-        "liblibc",
+-        "librustutils",
+-        "vendor.qti.qvirt-V2-rust",
+-        "vendor.qti.qvirtvendor-V1-rust",
+-    ],
+-    rlibs: [
+-        "libuevent_bindgen",
+-    ],
+-    shared_libs: [
+-        "libcutils",
+-    ],
+-    proc_macros: [
+-        "libserde_derive",
+-    ],
+-}
+diff --git a/qvirtservice/test_client/Android.bp b/qvirtservice/test_client/Android.bp
+deleted file mode 100644
+index 1c355f7..0000000
+--- a/qvirtservice/test_client/Android.bp
++++ /dev/null
+@@ -1,11 +0,0 @@
+-
+-rust_binary {
+-    name: "qvirtservice_testclient",
+-    product_specific: true,
+-    srcs: ["test_client.rs"],
+-    rustlibs: [
+-        "vendor.qti.qvirt-V2-rust",
+-        "liblogger",
+-        "liblog_rust",
+-    ],
+-}

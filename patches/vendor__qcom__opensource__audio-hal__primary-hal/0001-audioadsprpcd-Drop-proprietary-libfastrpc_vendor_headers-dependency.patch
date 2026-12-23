@@ -1,0 +1,50 @@
+From 468d9c73fb13fc067c786bd5563916185f4e8bf1 Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 00:00:00 +0800
+Subject: [PATCH] audioadsprpcd: Drop proprietary libfastrpc_vendor_headers
+ dependency
+
+---
+ adsprpcd/Android.bp | 2 --
+ adsprpcd/adsprpcd.c | 8 ++++++--
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/adsprpcd/Android.bp b/adsprpcd/Android.bp
+index 7d574bc..8847f2e 100644
+--- a/adsprpcd/Android.bp
++++ b/adsprpcd/Android.bp
+@@ -3,8 +3,6 @@ cc_binary {
+ 
+     srcs: ["adsprpcd.c"],
+ 
+-    header_libs: ["libfastrpc_vendor_headers"],
+-
+     shared_libs: [
+         "liblog",
+         "libdl",
+diff --git a/adsprpcd/adsprpcd.c b/adsprpcd/adsprpcd.c
+index 1bb9e9d..88af449 100644
+--- a/adsprpcd/adsprpcd.c
++++ b/adsprpcd/adsprpcd.c
+@@ -36,15 +36,19 @@
+ #endif
+ 
+ #define VERIFY_PRINT_INFO 0
++#define VERIFY_EPRINTF ALOGE
++#define VERIFY_IPRINTF ALOGI
+ 
++#include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <dlfcn.h>
+ #include <unistd.h>
+ #include <errno.h>
+-#include "verify.h"
+-#include "AEEStdErr.h"
+ #include <cutils/properties.h>
++#include <log/log.h>
++
++#define AEE_ECONNREFUSED 0x72
+ 
+ #ifndef ADSP_DEFAULT_LISTENER_NAME
+ #define ADSP_DEFAULT_LISTENER_NAME "libadsp_default_listener.so"

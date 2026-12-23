@@ -1,0 +1,454 @@
+From 812f6d047bfbb74ce07499cee4c213529bfbddba Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 15:06:45 +0800
+Subject: [PATCH 2/3] power: Raise ADPF uclamp ceiling for SM8750 Prime and fix
+ powerhint.xml
+
+- Raise ADPF uclamp ceiling above SM8750 Gold->Prime upmigrate threshold (754)
+  so frame-missing SurfaceFlinger and app threads can utilize Prime cores.
+- Stop routing Mode::FIXED_PERFORMANCE to throttling SUSTAINED_PERFORMANCE.
+- Fix Taget typo in sun powerhint.xml and drop non-existent LITTLE opcodes.
+---
+ Power.cpp                |   2 -
+ PowerHintSession.cpp     |   2 +-
+ config/sun/powerhint.xml | 113 ++++++++++++++++-----------------------
+ 3 files changed, 46 insertions(+), 71 deletions(-)
+
+diff --git a/Power.cpp b/Power.cpp
+index 6ca5c2f..c947f20 100644
+--- a/Power.cpp
++++ b/Power.cpp
+@@ -176,7 +176,6 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
+             }
+             break;
+         case Mode::SUSTAINED_PERFORMANCE:
+-        case Mode::FIXED_PERFORMANCE:
+             power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, enabled ? &enabled : NULL);
+             break;
+         default:
+@@ -199,7 +198,6 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
+         case Mode::LAUNCH:
+         case Mode::INTERACTIVE:
+         case Mode::SUSTAINED_PERFORMANCE:
+-        case Mode::FIXED_PERFORMANCE:
+             *_aidl_return = true;
+             break;
+         default:
+diff --git a/PowerHintSession.cpp b/PowerHintSession.cpp
+index 8bd16bf..3aec7e2 100644
+--- a/PowerHintSession.cpp
++++ b/PowerHintSession.cpp
+@@ -176,7 +176,7 @@ PowerHintSessionImpl::~PowerHintSessionImpl() {
+ }
+ 
+ uint32_t PowerHintSessionImpl::uclampCeilingLocked() const {
+-    return (mTag == SessionTag::SURFACEFLINGER) ? 720U : 640U;
++    return (mTag == SessionTag::SURFACEFLINGER) ? 1024U : 960U;
+ }
+ 
+ uint32_t PowerHintSessionImpl::uclampLoadUpLocked() const {
+diff --git a/config/sun/powerhint.xml b/config/sun/powerhint.xml
+index 79e221a..cd3cbc1 100644
+--- a/config/sun/powerhint.xml
++++ b/config/sun/powerhint.xml
+@@ -46,8 +46,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130A" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu1 gpu2 -->
+@@ -64,8 +63,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130B" Enable="true" Target="sun, tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu1 gpu3 -->
+@@ -82,8 +80,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130C" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu2 gpu1 -->
+@@ -100,8 +97,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130D" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu2 gpu2 -->
+@@ -118,8 +114,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130E" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu2 gpu3 -->
+@@ -136,8 +131,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x0000130F" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu3 gpu1 -->
+@@ -154,8 +148,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x00001310" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu3 gpu2 -->
+@@ -172,8 +165,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x00001311" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!-- qvr level cpu3 gpu3 -->
+@@ -190,8 +182,7 @@
+         <!-- Indefinite Duration -->
+         <Config
+             Id="0x00001312" Enable="true" Target="sun,tuna" Timeout="0"
+-            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800100, 0x253, 0x40804100, 0x506,
+-            0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
++            Resources="0x40800000, 0x386, 0x40804000, 0x82C, 0x40800200, 0x399, 0x40804200, 0x840, 0x42804000, 0x9, 0x42808000, 0x5, 0x41000000, 0x3,
+             0x41000200, 0x1"/>
+ 
+         <!--camera ZSLPreview-->
+@@ -324,7 +315,7 @@
+         <!-- MPCTLV3_CPUBW_HWMON_HYST_OPT, 0 -->
+         <Config
+             Id="0x00001334" Enable="true" Timeout="0" Target="sun"
+-            Resources="0x40400000, 0x1, 0x40800100, 0x40C, 0x40800000, 0x4CC, 0x40C20000, 0x14,
++            Resources="0x40400000, 0x1, 0x40800000, 0x4CC, 0x40C20000, 0x14,
+             0x40C1C000, 0x1E, 0x41820000, 0x0A, 0x41808000, 0x50, 0x4180C000, 0"/>
+ 
+         <!-- camera open tunings-->
+@@ -385,7 +376,7 @@
+         <Config
+             Id="0x00001330" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x21, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x21,
+-            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x858B8 ,0x40804100, 0x433, 0x41444100,0,
++            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x858B8 ,0x41444100,0,
+             0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A, 0x40CE0200, 0x00550055,
+             0x43C0C000, 0, 0x4143C100, 0x2EC, 0x41010300, 1, 0x41014300, 0x14, 0x4144C100, 0x87F00,
+             0x4144C000, 0x0, 0x4144C300, 0x0, 0x42C40000, 1"/>
+@@ -412,7 +403,7 @@
+         <Config
+             Id="0x00001331" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x21, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x21,
+-            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x858B8 ,0x40804100, 0x433, 0x41444100, 0,
++            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x858B8 ,0x41444100, 0,
+             0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A, 0x40CE0200, 0x00550055,
+             0x41008000, 0, 0x41008100, 0, 0x41008200, 0, 0x43C0C000, 0, 0x4143C100, 0x2EC,
+             0x41010300, 1, 0x41014300, 0x14, 0x42C40000, 1"/>
+@@ -441,8 +432,7 @@
+         <Config
+             Id="0x00001332" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x10, 0x41834000, 0x96, 0x41838000, 0, 0x41878000, 0x32, 0x43034000, 0x10,
+-            0x43020000, 0x96, 0x43024000, 0, 0x43048000, 0x32, 0x4303C000, 0x17BA38, 0x40804100, 0x433,
+-            0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A,
++            0x43020000, 0x96, 0x43024000, 0, 0x43048000, 0x32, 0x4303C000, 0x17BA38, 0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A,
+             0x40CE0200, 0x00550055, 0x41008000, 0, 0x41008100, 0, 0x41008200, 0, 0x43C0C000, 0,
+             0x4143C100, 0x2EC, 0x41010300, 1, 0x41014300, 0x14, 0x42C40000, 1"/>
+ 
+@@ -468,8 +458,7 @@
+         <Config
+             Id="0x00001340" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x10, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x10,
+-            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x17BA38, 0x40804100, 0x433,
+-            0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A,
++            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x17BA38, 0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A,
+             0x40CE0200, 0x00550055, 0x41008000, 0, 0x41008100, 0, 0x41008200, 0, 0x43C0C000, 0,
+             0x4143C100, 0x2EC, 0x41010300, 1, 0x41014300, 0x14, 0x42C40000, 1"/>
+ 
+@@ -493,7 +482,7 @@
+         <Config
+             Id="0x00001333" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x10, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x10,
+-            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x17BA38, 0x40804100, 0x433, 0x41444100, 0,
++            0x43020000, 0x64, 0x43024000, 0, 0x4303C000, 0x17BA38, 0x41444100, 0,
+             0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0032000A, 0x40CE0200, 0x00550055,
+             0x41008000, 0, 0x41008100, 0, 0x41008200, 0"/>
+ 
+@@ -521,7 +510,7 @@
+         <Config
+             Id="0x00001335" Enable="true" Timeout="0" Target="tuna"
+             Resources="0x4183C000, 0x21, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x21,
+-            0x43020000, 0x64, 0x43024000, 0, 0x40804100, 0x433, 0x41444100, 0, 0x41444000, 0,
++            0x43020000, 0x64, 0x43024000, 0, 0x41444100, 0, 0x41444000, 0,
+             0x41440000, 0x63, 0x40CE0000, 0x0028000A, 0x40CE0200, 0x00550055, 0x41008000, 0, 
+             0x41008100, 0, 0x41008200, 0, 0x43C0C000, 0, 0x4143C100, 0x2EC, 0x41010300, 1,
+             0x41014300, 0x14, 0x42C40000, 1"/>
+@@ -537,7 +526,7 @@
+         <!-- MPCTLV3_CPUBW_HWMON_HYST_OPT, 0 -->
+         <Config
+             Id="0x00001334" Enable="true" Timeout="0" Target="tuna"
+-            Resources="0x40400000, 0x1, 0x40800100, 0x40C, 0x40800000, 0x4CC, 0x40C20000, 0x14,
++            Resources="0x40400000, 0x1, 0x40800000, 0x4CC, 0x40C20000, 0x14,
+             0x40C1C000, 0x1E, 0x41820000, 0x0A, 0x41808000, 0x50, 0x4180C000, 0"/>
+ 
+         <!-- camera open tunings-->
+@@ -582,7 +571,7 @@
+         <!-- MPCTLV3_SCHED_UPMIGRATE, 0x1E -->
+         <Config
+             Id="0x00001339" Enable="true" Timeout="0" Target="tuna"
+-            Resources="0x40400000, 0x1, 0x40800100, 0x433, 0x40800000, 0x553, 0x40C20000, 0X14,
++            Resources="0x40400000, 0x1, 0x40800000, 0x553, 0x40C20000, 0X14,
+             0x40C1C000, 0X1E"/>
+ 
+         <!-- decode 240 fps tunings-->
+@@ -612,25 +601,25 @@
+         <!-- psm light mode power hint-->
+         <!-- MPCTLV3_MIN_FREQ_CLUSTER_BIG_CORE_0, 0XA -->
+         <Config
+-            Id="0x000015E0" Type="0x81" Enable="true" Timeout="0" Taget="sun,tuna"
++            Id="0x000015E0" Type="0x81" Enable="true" Timeout="0" Target="sun,tuna"
+             Resources="0x40800000, 0XA"/>
+ 
+         <!-- psm medium mode power hint-->
+         <!-- MPCTLV3_MIN_FREQ_CLUSTER_BIG_CORE_0, 0XA -->
+         <Config
+-            Id="0x000015E0" Type="0x82" Enable="true" Timeout="0" Taget="sun,tuna"
++            Id="0x000015E0" Type="0x82" Enable="true" Timeout="0" Target="sun,tuna"
+             Resources="0x40800000, 0XA"/>
+ 
+         <!-- psm deep mode power hint-->
+         <!-- MPCTLV3_MIN_FREQ_CLUSTER_BIG_CORE_0, 0XA -->
+         <Config
+-            Id="0x000015E0" Type="0x83" Enable="true" Timeout="0" Taget="sun,tuna"
++            Id="0x000015E0" Type="0x83" Enable="true" Timeout="0" Target="sun,tuna"
+             Resources="0x40800000, 0XA"/>
+ 
+         <!-- psm release mode power hint-->
+         <!-- MPCTLV3_MIN_FREQ_CLUSTER_BIG_CORE_0, 0XA -->
+         <Config
+-            Id="0x000015E0" Type="0x80" Enable="true" Timeout="0" Taget="sun,tuna"
++            Id="0x000015E0" Type="0x80" Enable="true" Timeout="0" Target="sun,tuna"
+             Resources="0x40800000, 0XA"/>
+ 
+         <!-- video decode 30 fps non secure content tunings-->
+@@ -665,7 +654,7 @@
+             Id="0x00001330" Enable="true" Timeout="0" Target="kera"
+             Resources="0x4183C000, 0x21, 0x41834000, 0x64, 0x41838000, 0, 0x43034000, 0x21,
+             0x43020000, 0x64, 0x43024000, 0, 0x41444100, 0, 0x41440100, 0x63,
+-            0x40804100, 0x386, 0x41008000, 0, 0x40CF4000, 0x0023001E, 0x40CE0000, 0x0023001E,
++            0x41008000, 0, 0x40CF4000, 0x0023001E, 0x40CE0000, 0x0023001E,
+             0x40CE0200, 0x00550050, 0x43048000, 0x32, 0x41878000, 0x32"/>
+ 
+         <!--camera 30fps-->
+@@ -687,8 +676,7 @@
+         <Config
+             Id="0x00001331" Enable="true" Timeout="0" Target="kera"
+             Resources="0x4183C000, 0x21, 0x41834000, 0x96, 0x41838000, 0, 0x43034000, 0x21,
+-            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0xBB800, 0x40804100, 0x386,
+-            0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E,
++            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0xBB800, 0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E,
+             0x40CE0200, 0x00550055, 0x41008000, 0, 0x43048000, 0x32, 0x41878000, 0x32"/>
+ 
+         <!--camera 60fps-->
+@@ -711,8 +699,7 @@
+         <Config
+             Id="0x00001332" Enable="true" Timeout="0" Target="kera"
+             Resources="0x4183C000, 0x10, 0x41834000, 0x96, 0x41838000, 0, 0x43034000, 0x10,
+-            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0x14A780, 0x40804100, 0x386,
+-            0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E, 0x40CE0200,
++            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0x14A780, 0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E, 0x40CE0200,
+             0x00550055, 0x41008000, 0, 0x43048000, 0x32, 0x41878000, 0x32, 0x43C70000, 0xFFFF"/>
+ 
+         <!-- camera HFR -->
+@@ -734,8 +721,7 @@
+         <Config
+             Id="0x00001333" Enable="true" Timeout="0" Target="kera"
+             Resources="0x4183C000, 0x10, 0x41834000, 0x96, 0x41838000, 0, 0x43034000, 0x10,
+-            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0x14A780, 0x40804100, 0x386,
+-            0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E,
++            0x43020000, 0x96, 0x43024000, 0, 0x4303C000, 0x14A780, 0x41444100, 0, 0x41444000, 0, 0x41440000, 0x63, 0x40CE0000, 0x0023001E,
+             0x40CE0200, 0x00550055, 0x41008000, 0, 0x43048000, 0x32, 0x41878000, 0x32"/>
+ 
+         <!--video encode HFR 480 fps-->
+@@ -749,7 +735,7 @@
+         <!-- MPCTLV3_MAX_FREQ_CLUSTER_PLUS_CORE_0, 0xFFF -->
+         <Config
+             Id="0x00001334" Enable="true" Timeout="0" Target="kera"
+-            Resources="0x40400000, 0x1, 0x40800100, 0x459, 0x40800000, 0x506, 0x40C20000, 0x14,
++            Resources="0x40400000, 0x1, 0x40800000, 0x506, 0x40C20000, 0x14,
+             0x40C1C000, 0x1E, 0x41820000, 0x0A, 0x41808000, 0x50, 0x4180C000, 0"/>
+ 
+         <!-- same settings for all the qvr power levels intentionally -->
+@@ -767,8 +753,7 @@
+         <Config
+             Id="0x0000130A" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu1 gpu2 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -784,8 +769,7 @@
+         <Config
+             Id="0x0000130B" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866,0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu1 gpu3 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -801,8 +785,7 @@
+         <Config
+             Id="0x0000130C" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu2 gpu1 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -818,8 +801,7 @@
+         <Config
+             Id="0x0000130D" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu2 gpu2 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -835,8 +817,7 @@
+         <Config
+             Id="0x0000130E" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu2 gpu3 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -852,8 +833,7 @@
+         <Config
+             Id="0x0000130F" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu3 gpu1 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -869,8 +849,7 @@
+         <Config
+             Id="0x00001310" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu3 gpu2 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -886,8 +865,7 @@
+         <Config
+             Id="0x00001311" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- qvr level cpu3 gpu3 -->
+         <!-- Prime CPU - Cluster min freq ~.960 Ghz -->
+@@ -903,8 +881,7 @@
+         <Config
+             Id="0x00001312" Enable="true" Target="kera" Timeout="0"
+             Resources="0x40800200, 0x3C0, 0x40804200, 0x866, 0x40800000, 0x279,
+-            0x40804000, 0x819, 0x40800100, 0x253, 0x40804100, 0x459,
+-            0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
++            0x40804000, 0x819, 0x42804000, 0x4, 0x42808000, 0x0, 0x41000000, 0x2"/>
+ 
+         <!-- sustained performance -->
+         <!-- Prime CPU - Cluster min freq uncapped -->
+@@ -918,8 +895,8 @@
+         <!-- GPUBW freq uncapped -->
+         <Config
+             Id="0x00001206" Enable="true" Timeout="0" Target="kera"
+-            Resources="0x40800200, 0x0, 0x40800000, 0x0, 0x40800100, 0x0, 0x40804200, 0x3C0,
+-            0x40804000, 0x579, 0x40804100, 0x459, 0X4280C000, 0x11D, 0X42810000, 0x1BB,
++            Resources="0x40800200, 0x0, 0x40800000, 0x0, 0x40804200, 0x3C0,
++            0x40804000, 0x579, 0X4280C000, 0x11D, 0X42810000, 0x1BB,
+             0x42814000, 0x0"/>
+ 
+         <!-- vr mode -->
+@@ -934,8 +911,8 @@
+         <!-- GPUBW uncapped -->
+         <Config
+             Id="0x00001207" Enable="true" Timeout="0" Target="kera"
+-            Resources="0x40800200, 0x3C0, 0x40800000, 0x506, 0x40800100, 0x386, 0x40804200, 0x866,
+-            0x40804000, 0x6AC, 0x40804100, 0x639, 0X4280C000, 0x11D, 0X4280C000, 0x21C,
++            Resources="0x40800200, 0x3C0, 0x40800000, 0x506, 0x40804200, 0x866,
++            0x40804000, 0x6AC, 0X4280C000, 0x11D, 0X4280C000, 0x21C,
+             0x42814000, 0x0"/>
+ 
+         <!-- vr mode sustained performance -->
+@@ -950,8 +927,8 @@
+         <!-- GPUBW uncapped  -->
+         <Config
+             Id="0x00001301" Enable="true" Timeout="0" Target="kera"
+-            Resources="0x40800200, 0x3C0, 0x40800000, 0x506, 0x40800100, 0x459, 0x40804200, 0x3C0,
+-            0x40804000, 0x506, 0x40804100, 0x459, 0X4280C000, 0x1BB, 0X42810000, 0x1BB,
++            Resources="0x40800200, 0x3C0, 0x40800000, 0x506, 0x40804200, 0x3C0,
++            0x40804000, 0x506, 0X4280C000, 0x1BB, 0X42810000, 0x1BB,
+             0x42814000, 0x0"/>
+ 
+         <!-- camera open tunings-->
+@@ -966,7 +943,7 @@
+         <Config
+             Id="0x00001337" Enable="true" Timeout="0" Target="kera"
+             Resources="0x40400000, 0x1, 0x40C00000, 0x1, 0x40804000, 0x6AC, 0x40800000, 0x6AC,
+-            0x40804100, 0x639, 0x40800100, 0x639, 0x40800200, 0x866, 0x40804200, 0x866"/>
++            0x40800200, 0x866, 0x40804200, 0x866"/>
+ 
+         <!-- camera close tunings-->
+         <!-- MPCTLV3_ALL_CPUS_PWR_CLPS_DIS, 0x1 -->
+@@ -979,7 +956,7 @@
+          <Config
+             Id="0x00001338" Enable="true" Timeout="0" Target="kera"
+             Resources="0x40400000, 0x1, 0x40804000, 0x6AC, 0x40800000, 0x6AC,
+-            0x40804100, 0x639, 0x40800100, 0x639, 0x40800200, 0x866, 0x40804200, 0x866"/>
++            0x40800200, 0x866, 0x40804200, 0x866"/>
+ 
+          <!-- camera snapshot tunings-->
+          <!-- MPCTLV3_ALL_CPUS_PWR_CLPS_DIS, 0x1 -->
+@@ -989,7 +966,7 @@
+          <!-- MPCTLV3_SCHED_UPMIGRATE, 0x1E -->
+          <Config
+             Id="0x00001339" Enable="true" Timeout="0" Target="kera"
+-            Resources="0x40400000, 0x1, 0x40800100, 0x459, 0x40800000, 0x4A6,
++            Resources="0x40400000, 0x1, 0x40800000, 0x4A6,
+             0x40CE0000, 0x001E0014"/>
+     </Powerhint>
+ </HintConfigs>

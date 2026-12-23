@@ -1,0 +1,43 @@
+From 513122af9a0cbc6f9ae3053700255ad650608a4a Mon Sep 17 00:00:00 2001
+From: dada-aosp builder <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 21:20:15 +0800
+Subject: [PATCH 3/3] power: Eliminate idle 4 Hz FMQ channel polling wakeups
+
+---
+ Power.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/Power.cpp b/Power.cpp
+index c947f20..610c888 100644
+--- a/Power.cpp
++++ b/Power.cpp
+@@ -334,23 +334,26 @@ ndk::ScopedAStatus Power::getSessionChannel(int32_t tgid, int32_t uid,
+         std::array<ChannelMessage, kChannelQueueCapacity> batch;
+         while (!raw->stop.load(std::memory_order_acquire)) {
+             uint32_t efState = 0;
+-            raw->eventFlag->wait(kWriteFlagBitmask | kShutdownFlagBitmask, &efState,
+-                                 250'000'000LL, true);
++            raw->eventFlag->wait(kWriteFlagBitmask | kShutdownFlagBitmask, &efState, 0, true);
+             if (raw->stop.load(std::memory_order_acquire) || (efState & kShutdownFlagBitmask)) {
+                 break;
+             }
++            bool readAny = false;
+             size_t avail = raw->msgQueue->availableToRead();
+             while (avail > 0 && !raw->stop.load(std::memory_order_acquire)) {
+                 const size_t n = std::min(avail, batch.size());
+                 if (!raw->msgQueue->read(batch.data(), n)) {
+                     break;
+                 }
++                readAny = true;
+                 for (size_t i = 0; i < n; ++i) {
+                     dispatchSessionChannelMessage(raw->tgid, raw->uid, batch[i]);
+                 }
+                 avail = raw->msgQueue->availableToRead();
+             }
+-            raw->eventFlag->wake(kReadFlagBitmask);
++            if (readAny) {
++                raw->eventFlag->wake(kReadFlagBitmask);
++            }
+         }
+     });
+ 

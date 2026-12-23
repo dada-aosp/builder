@@ -1,0 +1,1628 @@
+From 22105064b0892871913ea9596c13f0c06dcd56b6 Mon Sep 17 00:00:00 2001
+From: dada-aosp <builder@dada-aosp.local>
+Date: Wed, 23 Dec 2026 10:05:39 +0800
+Subject: [PATCH 1/3] power: Add SM8750 launch/interaction/expensive-rendering
+ hints, per-thread ADPF uclamp, and FMQ channel
+
+---
+ Android.mk                        |  12 +-
+ Power.cpp                         | 308 +++++++++++---
+ Power.h                           |  21 +-
+ PowerHintSession.cpp              | 666 +++++++++++++++---------------
+ PowerHintSession.h                |  99 +++--
+ android.hardware.power-service.rc |   1 +
+ config/sun/powerhint.xml          |  11 +-
+ power-common.c                    |  22 +-
+ power-sun.c                       |  69 ++++
+ utils.c                           |  15 +-
+ utils.h                           |   1 +
+ 11 files changed, 789 insertions(+), 436 deletions(-)
+ create mode 100644 power-sun.c
+
+diff --git a/Android.mk b/Android.mk
+index 3be6a57..49c2a58 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -82,10 +82,19 @@ ifeq ($(call is-board-platform-in-list,msmnile), true)
+ LOCAL_SRC_FILES += power-msmnile.c
+ endif
+ 
++ifeq ($(call is-board-platform-in-list,sun), true)
++LOCAL_SRC_FILES += power-sun.c
++LOCAL_CFLAGS += -DSUN_POWER_HAL
++endif
++
+ ifeq ($(TARGET_USES_INTERACTION_BOOST),true)
+     LOCAL_CFLAGS += -DINTERACTION_BOOST
+ endif
+ 
++ifneq ($(TARGET_TAP_TO_WAKE_NODE),)
++    LOCAL_CFLAGS += -DTAP_TO_WAKE_NODE=\"$(TARGET_TAP_TO_WAKE_NODE)\"
++endif
++
+ ifeq ($(call is-board-platform-in-list,trinket), true)
+ LOCAL_MODULE := power.qcom
+ LOCAL_MODULE_TAGS := optional
+@@ -108,7 +117,8 @@ include $(CLEAR_VARS)
+ LOCAL_SHARED_LIBRARIES := android.hardware.common-V2-ndk android.hardware.common.fmq-V1-ndk libfmq liblog libcutils libdl libxml2 libbase libutils libbinder_ndk android.hardware.power-V5-ndk libbinder libclang_rt.ubsan_standalone
+ LOCAL_HEADER_LIBRARIES += libutils_headers
+ LOCAL_HEADER_LIBRARIES += libhardware_headers
+-LOCAL_SRC_FILES := power-common.c metadata-parser.c utils.c list.c hint-data.c powerhintparser.c Power.cpp fuzzer.cpp PowerHintSession.cpp
++LOCAL_SRC_FILES := power-common.c power-sun.c metadata-parser.c utils.c list.c hint-data.c powerhintparser.c Power.cpp fuzzer.cpp PowerHintSession.cpp
++LOCAL_CFLAGS += -DSUN_POWER_HAL
+ LOCAL_C_INCLUDES := external/libxml2/include \
+                     external/icu/icu4c/source/common
+ 
+diff --git a/Power.cpp b/Power.cpp
+index 1d4f140..6ca5c2f 100644
+--- a/Power.cpp
++++ b/Power.cpp
+@@ -36,25 +36,31 @@
+ #include "Power.h"
+ #include "PowerHintSession.h"
+ 
+-#include <android-base/logging.h>
+-#include <fmq/AidlMessageQueue.h>
+-#include <fmq/EventFlag.h>
+-#include <thread>
+-
+ #include <aidl/android/hardware/power/BnPower.h>
+-
++#include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android/binder_manager.h>
+ #include <android/binder_process.h>
++#include <fmq/AidlMessageQueue.h>
++#include <fmq/EventFlag.h>
++#include <utils/Errors.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <thread>
++#include <vector>
+ 
+-using ::aidl::android::hardware::power::BnPower;
+-using ::aidl::android::hardware::power::IPower;
+-using ::aidl::android::hardware::power::Mode;
+-using ::aidl::android::hardware::power::Boost;
+ using ::aidl::android::hardware::common::fmq::MQDescriptor;
+ using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
++using ::aidl::android::hardware::power::BnPower;
++using ::aidl::android::hardware::power::Boost;
++using ::aidl::android::hardware::power::ChannelConfig;
+ using ::aidl::android::hardware::power::ChannelMessage;
++using ::aidl::android::hardware::power::IPower;
++using ::aidl::android::hardware::power::Mode;
+ using ::android::AidlMessageQueue;
++using ::android::hardware::EventFlag;
+ 
+ using ::ndk::ScopedAStatus;
+ using ::ndk::SharedRefBase;
+@@ -65,16 +71,90 @@ namespace hardware {
+ namespace power {
+ namespace impl {
+ 
++namespace {
++constexpr size_t kChannelQueueCapacity = 64;
++constexpr size_t kMaxChannels = 64;
++constexpr uint32_t kReadFlagBitmask = 0x01;
++constexpr uint32_t kWriteFlagBitmask = 0x02;
++constexpr uint32_t kShutdownFlagBitmask = 0x04;
++constexpr int64_t kImminentMinIntervalNs = 150'000'000LL;
++
++uint64_t makeChannelKey(int32_t tgid, int32_t uid) {
++    return (static_cast<uint64_t>(static_cast<uint32_t>(tgid)) << 32) |
++           static_cast<uint32_t>(uid);
++}
++
++int64_t steadyNowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++}
++}  // namespace
++
++struct SessionChannelEntry {
++    int32_t tgid = 0;
++    int32_t uid = 0;
++    std::unique_ptr<AidlMessageQueue<ChannelMessage, SynchronizedReadWrite>> msgQueue;
++    std::unique_ptr<AidlMessageQueue<int8_t, SynchronizedReadWrite>> flagQueue;
++    EventFlag* eventFlag = nullptr;
++    std::atomic<bool> stop{false};
++    std::thread worker;
++
++    void shutdown() {
++        stop.store(true, std::memory_order_release);
++        if (eventFlag != nullptr) {
++            eventFlag->wake(kShutdownFlagBitmask);
++        }
++        if (worker.joinable()) {
++            worker.join();
++        }
++        if (eventFlag != nullptr) {
++            EventFlag::deleteEventFlag(&eventFlag);
++            eventFlag = nullptr;
++        }
++    }
++
++    ~SessionChannelEntry() {
++        shutdown();
++    }
++};
++
+ void setInteractive(bool interactive) {
+-    set_interactive(interactive ? 1:0);
++    set_interactive(interactive ? 1 : 0);
++}
++
++Power::Power() : BnPower() {
++    power_init();
++}
++
++Power::~Power() {
++    std::vector<std::unique_ptr<SessionChannelEntry>> closing;
++    {
++        std::lock_guard<std::mutex> lock(mChannelMutex);
++        closing.reserve(mChannels.size());
++        for (auto& kv : mChannels) {
++            closing.push_back(std::move(kv.second));
++        }
++        mChannels.clear();
++    }
++    for (auto& entry : closing) {
++        if (entry) {
++            entry->shutdown();
++        }
++    }
+ }
+ 
+ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
+-    LOG(INFO) << "Power setMode: " << static_cast<int32_t>(type) << " to: " << enabled;
+-    switch(type){
++    switch (type) {
++#ifdef TAP_TO_WAKE_NODE
+         case Mode::DOUBLE_TAP_TO_WAKE:
+-        case Mode::LOW_POWER:
++            ::android::base::WriteStringToFile(enabled ? "1" : "0", TAP_TO_WAKE_NODE, true);
++            break;
++#endif
+         case Mode::LAUNCH:
++            power_hint(POWER_HINT_LAUNCH, enabled ? &enabled : NULL);
++            break;
++        case Mode::LOW_POWER:
+         case Mode::DEVICE_IDLE:
+         case Mode::DISPLAY_INACTIVE:
+         case Mode::AUDIO_STREAMING_LOW_LATENCY:
+@@ -83,37 +163,40 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
+         case Mode::CAMERA_STREAMING_MID:
+         case Mode::CAMERA_STREAMING_HIGH:
+         case Mode::VR:
+-            LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
+             break;
+         case Mode::EXPENSIVE_RENDERING:
+             set_expensive_rendering(enabled);
+             break;
+         case Mode::INTERACTIVE:
++            mInteractive.store(enabled, std::memory_order_release);
+             setInteractive(enabled);
+-            power_hint(POWER_HINT_INTERACTION, NULL);
++            if (enabled) {
++                int32_t wakeDurationMs = 200;
++                power_hint(POWER_HINT_INTERACTION, &wakeDurationMs);
++            }
+             break;
+         case Mode::SUSTAINED_PERFORMANCE:
+         case Mode::FIXED_PERFORMANCE:
+-            power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, NULL);
++            power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, enabled ? &enabled : NULL);
+             break;
+         default:
+-            LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
+             break;
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
+-    LOG(INFO) << "Power isModeSupported: " << static_cast<int32_t>(type);
+-
+-    switch(type){
++    if (_aidl_return == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    switch (type) {
+         case Mode::EXPENSIVE_RENDERING:
+-            if (is_expensive_rendering_supported()) {
+-                *_aidl_return = true;
+-            } else {
+-                *_aidl_return = false;
+-            }
++            *_aidl_return = is_expensive_rendering_supported();
+             break;
++#ifdef TAP_TO_WAKE_NODE
++        case Mode::DOUBLE_TAP_TO_WAKE:
++#endif
++        case Mode::LAUNCH:
+         case Mode::INTERACTIVE:
+         case Mode::SUSTAINED_PERFORMANCE:
+         case Mode::FIXED_PERFORMANCE:
+@@ -127,60 +210,177 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
+ }
+ 
+ ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
+-    LOG(INFO) << "Power setBoost: " << static_cast<int32_t>(type)
+-                << ", duration: " << durationMs;
++    switch (type) {
++        case Boost::INTERACTION:
++            power_hint(POWER_HINT_INTERACTION, &durationMs);
++            break;
++        case Boost::DISPLAY_UPDATE_IMMINENT:
++            if (mInteractive.load(std::memory_order_acquire)) {
++                const int64_t nowNs = steadyNowNs();
++                int64_t prevNs = mLastImminentNs.load(std::memory_order_relaxed);
++                if (nowNs - prevNs >= kImminentMinIntervalNs &&
++                    mLastImminentNs.compare_exchange_strong(prevNs, nowNs)) {
++                    int32_t shortDurationMs = 100;
++                    power_hint(POWER_HINT_INTERACTION, &shortDurationMs);
++                }
++            }
++            break;
++        default:
++            break;
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Power::isBoostSupported(Boost type, bool* _aidl_return) {
+-    LOG(INFO) << "Power isBoostSupported: " << static_cast<int32_t>(type);
+-    *_aidl_return = false;
++    if (_aidl_return == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    switch (type) {
++        case Boost::INTERACTION:
++        case Boost::DISPLAY_UPDATE_IMMINENT:
++            *_aidl_return = true;
++            break;
++        default:
++            *_aidl_return = false;
++            break;
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus Power::createHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
++ndk::ScopedAStatus Power::createHintSession(int32_t tgid, int32_t uid,
++                                            const std::vector<int32_t>& threadIds,
++                                            int64_t durationNanos,
+                                             std::shared_ptr<IPowerHintSession>* _aidl_return) {
+-    LOG(INFO) << "Power createHintSession";
+-    if (threadIds.size() == 0) {
+-        LOG(ERROR) << "Error: threadIds.size() shouldn't be " << threadIds.size();
+-        *_aidl_return = nullptr;
++    if (_aidl_return == nullptr || threadIds.empty()) {
++        if (_aidl_return != nullptr) {
++            *_aidl_return = nullptr;
++        }
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+-    *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos);
++    *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos, SessionTag::OTHER);
++    if (*_aidl_return == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Power::createHintSessionWithConfig(
+         int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
+-        SessionTag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return)
+-{
+-    auto out = createHintSession(tgid, uid, threadIds, durationNanos, _aidl_return);
+-    static_cast<PowerHintSessionImpl*>(_aidl_return->get())->getSessionConfig(config);
+-    return out;
++        SessionTag tag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return) {
++    if (_aidl_return == nullptr || threadIds.empty()) {
++        if (_aidl_return != nullptr) {
++            *_aidl_return = nullptr;
++        }
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    auto session = setPowerHintSession(tgid, uid, threadIds, durationNanos, tag);
++    if (session == nullptr) {
++        *_aidl_return = nullptr;
++        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
++    }
++    *_aidl_return = session;
++    if (config != nullptr) {
++        static_cast<PowerHintSessionImpl*>(session.get())->getSessionConfig(config);
++    }
++    return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig* _aidl_return) {
+-    static AidlMessageQueue<ChannelMessage, SynchronizedReadWrite> stubQueue{20, true};
+-    static std::thread stubThread([&] {
+-        ChannelMessage data;
+-        // This loop will only run while there is data waiting
+-        // to be processed, and blocks on a futex all other times
+-        while (stubQueue.readBlocking(&data, 1, 0)) {
++ndk::ScopedAStatus Power::getSessionChannel(int32_t tgid, int32_t uid,
++                                            ChannelConfig* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    const uint64_t key = makeChannelKey(tgid, uid);
++    std::lock_guard<std::mutex> lock(mChannelMutex);
++    auto it = mChannels.find(key);
++    if (it != mChannels.end() && it->second != nullptr) {
++        _aidl_return->channelDescriptor = it->second->msgQueue->dupeDesc();
++        _aidl_return->eventFlagDescriptor = it->second->flagQueue->dupeDesc();
++        _aidl_return->readFlagBitmask = kReadFlagBitmask;
++        _aidl_return->writeFlagBitmask = kWriteFlagBitmask;
++        return ndk::ScopedAStatus::ok();
++    }
++
++    if (mChannels.size() >= kMaxChannels) {
++        LOG(WARNING) << "Session channel cap reached (" << kMaxChannels << ")";
++        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
++    }
++
++    auto entry = std::make_unique<SessionChannelEntry>();
++    entry->tgid = tgid;
++    entry->uid = uid;
++    entry->msgQueue = std::make_unique<AidlMessageQueue<ChannelMessage, SynchronizedReadWrite>>(
++            kChannelQueueCapacity, false);
++    entry->flagQueue =
++            std::make_unique<AidlMessageQueue<int8_t, SynchronizedReadWrite>>(1, true);
++
++    if (!entry->msgQueue->isValid() || !entry->flagQueue->isValid()) {
++        LOG(ERROR) << "Failed to allocate valid FMQ for tgid=" << tgid << " uid=" << uid;
++        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
++    }
++
++    if (EventFlag::createEventFlag(entry->flagQueue->getEventFlagWord(), &entry->eventFlag) !=
++                ::android::OK ||
++        entry->eventFlag == nullptr) {
++        LOG(ERROR) << "Failed to create shared EventFlag for tgid=" << tgid << " uid=" << uid;
++        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
++    }
++
++    _aidl_return->channelDescriptor = entry->msgQueue->dupeDesc();
++    _aidl_return->eventFlagDescriptor = entry->flagQueue->dupeDesc();
++    _aidl_return->readFlagBitmask = kReadFlagBitmask;
++    _aidl_return->writeFlagBitmask = kWriteFlagBitmask;
++
++    SessionChannelEntry* raw = entry.get();
++    entry->worker = std::thread([raw]() {
++        std::array<ChannelMessage, kChannelQueueCapacity> batch;
++        while (!raw->stop.load(std::memory_order_acquire)) {
++            uint32_t efState = 0;
++            raw->eventFlag->wait(kWriteFlagBitmask | kShutdownFlagBitmask, &efState,
++                                 250'000'000LL, true);
++            if (raw->stop.load(std::memory_order_acquire) || (efState & kShutdownFlagBitmask)) {
++                break;
++            }
++            size_t avail = raw->msgQueue->availableToRead();
++            while (avail > 0 && !raw->stop.load(std::memory_order_acquire)) {
++                const size_t n = std::min(avail, batch.size());
++                if (!raw->msgQueue->read(batch.data(), n)) {
++                    break;
++                }
++                for (size_t i = 0; i < n; ++i) {
++                    dispatchSessionChannelMessage(raw->tgid, raw->uid, batch[i]);
++                }
++                avail = raw->msgQueue->availableToRead();
++            }
++            raw->eventFlag->wake(kReadFlagBitmask);
+         }
+     });
+-    _aidl_return->channelDescriptor = stubQueue.dupeDesc();
+-    _aidl_return->readFlagBitmask = 0x01;
+-    _aidl_return->writeFlagBitmask = 0x02;
+-    _aidl_return->eventFlagDescriptor = std::nullopt;
++
++    mChannels.emplace(key, std::move(entry));
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus Power::closeSessionChannel(int32_t, int32_t) {
++ndk::ScopedAStatus Power::closeSessionChannel(int32_t tgid, int32_t uid) {
++    const uint64_t key = makeChannelKey(tgid, uid);
++    std::unique_ptr<SessionChannelEntry> closing;
++    {
++        std::lock_guard<std::mutex> lock(mChannelMutex);
++        auto it = mChannels.find(key);
++        if (it != mChannels.end()) {
++            closing = std::move(it->second);
++            mChannels.erase(it);
++        }
++    }
++    if (closing) {
++        closing->shutdown();
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Power::getHintSessionPreferredRate(int64_t* outNanoseconds) {
+-    LOG(INFO) << "Power getHintSessionPreferredRate";
++    if (outNanoseconds == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
+     *outNanoseconds = getSessionPreferredRate();
+     return ndk::ScopedAStatus::ok();
+ }
+diff --git a/Power.h b/Power.h
+index fcaba25..c6b6299 100644
+--- a/Power.h
++++ b/Power.h
+@@ -31,7 +31,13 @@
+ #define ANDROID_HARDWARE_POWER_POWER_H
+ 
+ #include <aidl/android/hardware/power/BnPower.h>
+-#include "aidl/android/hardware/power/SessionTag.h"
++#include <aidl/android/hardware/power/SessionTag.h>
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++
+ #include "power-common.h"
+ 
+ namespace aidl {
+@@ -40,11 +46,12 @@ namespace hardware {
+ namespace power {
+ namespace impl {
+ 
++struct SessionChannelEntry;
++
+ class Power : public BnPower {
+     public:
+-        Power() : BnPower(){
+-            power_init();
+-        }
++        Power();
++        ~Power() override;
+         ndk::ScopedAStatus setMode(Mode type, bool enabled) override;
+         ndk::ScopedAStatus isModeSupported(Mode type, bool* _aidl_return) override;
+         ndk::ScopedAStatus setBoost(Boost type, int32_t durationMs) override;
+@@ -61,6 +68,12 @@ class Power : public BnPower {
+         ndk::ScopedAStatus getSessionChannel(int32_t tgid, int32_t uid,
+                                         ChannelConfig* _aidl_return) override;
+         ndk::ScopedAStatus closeSessionChannel(int32_t tgid, int32_t uid) override;
++
++    private:
++        std::atomic<bool> mInteractive{true};
++        std::atomic<int64_t> mLastImminentNs{0};
++        std::mutex mChannelMutex;
++        std::unordered_map<uint64_t, std::unique_ptr<SessionChannelEntry>> mChannels;
+ };
+ 
+ }  // namespace impl
+diff --git a/PowerHintSession.cpp b/PowerHintSession.cpp
+index 5c48b02..8bd16bf 100644
+--- a/PowerHintSession.cpp
++++ b/PowerHintSession.cpp
+@@ -1,417 +1,437 @@
+ /*
+-* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+-* SPDX-License-Identifier: BSD-3-Clause-Clear
+-*/
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ * SPDX-License-Identifier: BSD-3-Clause-Clear
++ */
+ 
+-#include "PowerHintSession.h"
+-#include "utils.h"
+-#include "hint-data.h"
+-#include "performance.h"
+-#include <cutils/properties.h>
+-#include <dlfcn.h>
+-#include <cmath>
+-
+-#define PERF_EXT_LIB_PROP "ro.vendor.extension_library"
+-#define ADPF_DEBUG_PROP "vendor.debug.enable.adpf"
+-#define PROP_VAL_LENGTH 92
+-
+-#define CPU_BOOST_HINT 0x0000104E
+-#define MAX_THREADS 16
+-#define MAX_BOOST 200
+-#define MIN_BOOST -200
+-
+-#define SCHED_TASK_LOAD_BOOST 0x43C04000
+-#define MAX_TLB_THREADS 5
+-#define MAX_TLB_PCT 80
+-#define MIN_TLB_PCT -80
+-#define INC_TLB_PCT 10
+-#define DEC_TLB_PCT -10
+-
+-#include <android-base/logging.h>
+-#include "android/binder_auto_utils.h"
+ #define LOG_TAG "QTI PowerHAL"
+ 
+-std::unordered_map<PowerHintSessionImpl*, int32_t> mPowerHintSessions;
+-std::mutex mSessionLock;
++#include "PowerHintSession.h"
+ 
+-static int validateBoost(int boostVal, int boostSum) {
+-    boostSum += boostVal;
+-    if(boostSum > MAX_BOOST)
+-        return MAX_BOOST;
+-    else if(boostSum < MIN_BOOST)
+-        return MIN_BOOST;
+-    return boostSum;
+-}
++#include <android-base/logging.h>
++#include <cutils/properties.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+-void PowerHintSessionImpl::resetBoost() {
+-    if(mHandle > 0) {
+-        release_request(mHandle);
+-        if(mDebug) LOG(INFO) << "Handle " << mHandle << " released";
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <unordered_map>
++
++using ::aidl::android::hardware::power::ChannelMessage;
++using ::aidl::android::hardware::power::IPowerHintSession;
++using ::aidl::android::hardware::power::SessionConfig;
++using ::aidl::android::hardware::power::SessionHint;
++using ::aidl::android::hardware::power::SessionMode;
++using ::aidl::android::hardware::power::SessionTag;
++using ::aidl::android::hardware::power::WorkDuration;
++
++namespace {
++
++constexpr uint32_t kSchedFlagKeepPolicy = 0x08;
++constexpr uint32_t kSchedFlagKeepParams = 0x10;
++constexpr uint32_t kSchedFlagUtilClampMin = 0x20;
++constexpr uint32_t kSchedFlagUtilClampMax = 0x40;
++constexpr uint32_t kSchedFlagKeepAll = kSchedFlagKeepPolicy | kSchedFlagKeepParams;
++
++constexpr uint32_t kUclampMaxDefault = 1024;
++constexpr uint32_t kUclampMaxEfficiency = 512;
++constexpr uint32_t kUclampStepHysteresis = 16;
++constexpr uint32_t kUclampResumeFloor = 200;
++constexpr int64_t kStaleSessionTimeoutNs = 250'000'000LL;
++constexpr size_t kMaxTrackedThreads = 32;
++
++struct sched_attr_uclamp {
++    uint32_t size;
++    uint32_t sched_policy;
++    uint64_t sched_flags;
++    int32_t sched_nice;
++    uint32_t sched_priority;
++    uint64_t sched_runtime;
++    uint64_t sched_deadline;
++    uint64_t sched_period;
++    uint32_t sched_util_min;
++    uint32_t sched_util_max;
++};
++
++static_assert(sizeof(sched_attr_uclamp) == 56, "Linux sched_attr ABI size mismatch");
++
++void setThreadUclamp(int32_t tid, uint32_t uclampMin, uint32_t uclampMax) {
++    if (tid <= 0) {
++        return;
+     }
+-    mHandle = -1;
+-    mLastAction = LOAD_RESET;
++    sched_attr_uclamp attr = {};
++    attr.size = sizeof(attr);
++    attr.sched_flags = kSchedFlagKeepAll | kSchedFlagUtilClampMin | kSchedFlagUtilClampMax;
++    attr.sched_util_min = std::min(uclampMin, uclampMax);
++    attr.sched_util_max = std::min(uclampMax, kUclampMaxDefault);
++    syscall(SYS_sched_setattr, static_cast<pid_t>(tid), &attr, 0U);
+ }
+ 
+-static std::string printThreads(const std::vector<int32_t>& threadIds, int numThreads) {
+-    std::string str;
+-    for(int i = 0; i < numThreads; i++) {
+-        str = str + std::to_string(threadIds[i]) + " ";
+-    }
+-    return str;
++int64_t steadyNowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
+ }
+ 
+-bool PowerHintSessionImpl::perfBoost(int boostVal, int hintType) {
+-    int tBoostSum = mBoostSum;
+-    int mHandlePerfHint = -1;
+-
+-    if(hintType == LOAD_RESET){
+-        resetBoost();
+-        return true;
+-    }
+-
+-    if(hintType == LOAD_RESUME && mLastAction != LOAD_RESET) {
+-        tBoostSum = 0;
+-    }
++std::atomic<int32_t> sNextSessionId{1};
++std::mutex sRegistryLock;
++std::unordered_map<int32_t, std::weak_ptr<PowerHintSessionImpl>> sSessionRegistry;
+ 
+-    tBoostSum = validateBoost(boostVal, tBoostSum);
+-    if(tBoostSum != 0) {
+-        mHandlePerfHint = perf_hint_enable(CPU_BOOST_HINT, tBoostSum);
+-        if(mHandlePerfHint < 0) {
+-            LOG(ERROR) << "Unable to acquire Perf hint for" << CPU_BOOST_HINT;
+-            return false;
+-        }
+-    }
++void registerSession(const std::shared_ptr<PowerHintSessionImpl>& session) {
++    std::lock_guard<std::mutex> lock(sRegistryLock);
++    sSessionRegistry[session->sessionId()] = session;
++}
+ 
+-    if(mHandle > 0) {
+-        release_request(mHandle);
+-        if(mDebug) LOG(INFO) << "Handle " << mHandle << " released";
+-    }
+-    mBoostSum = tBoostSum;
+-    mHandle = mHandlePerfHint;
+-    mLastAction = hintType;
+-    return true;
++void unregisterSession(int32_t id) {
++    std::lock_guard<std::mutex> lock(sRegistryLock);
++    sSessionRegistry.erase(id);
+ }
+ 
+-bool PowerHintSessionImpl::taskLoadBoost(int loadType) {
+-    int boostSum = mTLBoostSum;
+-    int handle = -1;
++}  // namespace
+ 
+-    if(loadType == LOAD_RESET) {
+-        if(mTLBHandle > 0) {
+-            release_request(mTLBHandle);
+-            if(mDebug) LOG(INFO) << "Handle " << mTLBHandle << " released";
+-        }
+-        mTLBHandle = -1;
+-        mTLBoostSum = 0;
+-        return true;
++std::shared_ptr<IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid,
++                                                       const std::vector<int32_t>& threadIds,
++                                                       int64_t durationNanos, SessionTag tag) {
++    auto session =
++            ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds, durationNanos, tag);
++    if (session != nullptr) {
++        registerSession(session);
+     }
++    return session;
++}
+ 
+-    // Calculate boost sum
+-    if(loadType == LOAD_UP) {
+-        boostSum += INC_TLB_PCT;
+-        if(boostSum > MAX_TLB_PCT) {
+-            boostSum = MAX_TLB_PCT;
++void dispatchSessionChannelMessage(int32_t tgid, int32_t uid, const ChannelMessage& msg) {
++    std::shared_ptr<PowerHintSessionImpl> session;
++    {
++        std::lock_guard<std::mutex> lock(sRegistryLock);
++        auto it = sSessionRegistry.find(msg.sessionID);
++        if (it != sSessionRegistry.end()) {
++            session = it->second.lock();
+         }
+     }
+-    else if(loadType == LOAD_DOWN) {
+-        boostSum += DEC_TLB_PCT;
+-        if(boostSum < MIN_TLB_PCT) {
+-            boostSum = MIN_TLB_PCT;
+-        }
++    if (!session || session->tgid() != tgid || session->uid() != uid) {
++        return;
+     }
+ 
+-    if(mTLBHandle > 0) {
+-        // If no change in boost, keep handle
+-        if(boostSum == mTLBoostSum) {
+-            return true;
+-        }
+-        // Release old boost
+-        release_request(mTLBHandle);
+-        if(mDebug) LOG(INFO) << "Handle " << mTLBHandle << " released";
+-    }
+-    mTLBHandle = -1;
+-
+-    // Acquire new boost
+-    if(boostSum != 0) {
+-        int numThreads = (mThreadIds.size() > MAX_TLB_THREADS) ? MAX_TLB_THREADS : mThreadIds.size();
+-        int size = numThreads * 2;
+-        int list[size];
+-        for(int i = 0; i < size; i+=2) {
+-            list[i] = SCHED_TASK_LOAD_BOOST;
+-            list[i + 1] = (std::abs(boostSum) & 0x7F) | ((boostSum < 0) ? 0x80 : 0x00) | (mThreadIds[i/2] << 8);
++    using Tag = ChannelMessage::ChannelMessageContents::Tag;
++    switch (msg.data.getTag()) {
++        case Tag::targetDuration:
++            session->updateTargetWorkDuration(msg.data.get<Tag::targetDuration>());
++            break;
++        case Tag::hint:
++            session->sendHint(msg.data.get<Tag::hint>());
++            break;
++        case Tag::mode: {
++            const auto& m = msg.data.get<Tag::mode>();
++            session->setMode(m.modeInt, m.enabled);
++            break;
+         }
+-
+-        handle = interaction_with_handle(handle, 0, size, list);
+-        if(handle < 0) {
+-            LOG(ERROR) << "Unable to apply boost";
+-            // Do not update boost sum if handle is not acquired
+-            return false;
++        case Tag::workDuration: {
++            const auto& wd = msg.data.get<Tag::workDuration>();
++            WorkDuration item;
++            item.timeStampNanos = msg.timeStampNanos;
++            item.durationNanos = wd.durationNanos;
++            item.workPeriodStartTimestampNanos = wd.workPeriodStartTimestampNanos;
++            item.cpuDurationNanos = wd.cpuDurationNanos;
++            item.gpuDurationNanos = wd.gpuDurationNanos;
++            std::vector<WorkDuration> list(1, item);
++            session->reportActualWorkDuration(list);
++            break;
+         }
+-        if(mDebug) LOG(INFO) << "Handle " << handle << " for threads " << printThreads(mThreadIds, numThreads);
+-    }
+-    mTLBHandle = handle;
+-    mTLBoostSum = boostSum;
+-    return true;
+-}
+-
+-bool isSessionAlive(PowerHintSessionImpl* session) {
+-    if(mPowerHintSessions.find(session) != mPowerHintSessions.end())
+-        return true;
+-    return false;
+-}
+-
+-bool isSessionActive(PowerHintSessionImpl* session) {
+-    if(!isSessionAlive(session))
+-        return false;
+-    if(mPowerHintSessions[session] == 1)
+-        return true;
+-    return false;
+-}
+-
+-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos){
+-    LOG(INFO) << "setPowerHintSession ";
+-    std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> mPowerSession = ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds, durationNanos);
+-
+-    if(mPowerSession == nullptr) {
+-        return nullptr;
++        default:
++            break;
+     }
+-    return mPowerSession;
+ }
+ 
+-int64_t getSessionPreferredRate(){
+-    return 16666666L;
++int64_t getSessionPreferredRate() {
++    return 8333333L;
+ }
+ 
+-void setSessionActivity(PowerHintSessionImpl* session, bool flag) {
+-    std::lock_guard<std::mutex> mLockGuard(mSessionLock);
+-    if(flag)
+-        mPowerHintSessions[session] = 1;
+-    else
+-        mPowerHintSessions[session] = 0;
++PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,
++                                           const std::vector<int32_t>& threadIds,
++                                           int64_t durationNanos, SessionTag tag)
++    : mSessionId(sNextSessionId.fetch_add(1, std::memory_order_relaxed)),
++      mUid(uid),
++      mTgid(tgid),
++      mTag(tag),
++      mActive(true),
++      mClosed(false),
++      mPowerEfficiencyMode(false),
++      mDebug(property_get_bool("vendor.debug.enable.adpf", false)),
++      mTargetWorkDurationNanos(durationNanos > 0 ? durationNanos : 8333333LL),
++      mLastReportNs(0),
++      mIntegralError(0.0),
++      mConsecutiveJank(0),
++      mCurrentUclampMin(0),
++      mAppliedUclampMin(0),
++      mAppliedUclampMax(kUclampMaxDefault) {
++    const size_t n = std::min(threadIds.size(), kMaxTrackedThreads);
++    mThreadIds.assign(threadIds.begin(), threadIds.begin() + n);
+ }
+ 
+-void PowerHintSessionImpl::getPerfProperties() {
+-    char perfClientLib[PROPERTY_VALUE_MAX] = {0};
+-    if(!property_get(PERF_EXT_LIB_PROP, perfClientLib, nullptr)) {
+-        LOG(ERROR) << "Failed to get property " << PERF_EXT_LIB_PROP;
+-        return;
+-    }
+-    void* perfClientLibHandle = dlopen(perfClientLib, RTLD_NOW);
+-    if(!perfClientLibHandle) {
+-        LOG(ERROR) << "Unable to open " << perfClientLib << ": " << dlerror();
+-        return;
+-    }
+-    int (*perfGetPropExtn)(const char*, char*, size_t, const char*) = nullptr;
+-    perfGetPropExtn = (int (*)(const char*, char*, size_t, const char*))dlsym(perfClientLibHandle, "perf_get_prop_extn");
+-    if(!perfGetPropExtn) {
+-        LOG(ERROR) << "Unable to find perf_get_prop_extn function in " << perfClientLib << ": " << dlerror();
+-    }
+-    else {
+-        char debugEnable[PROP_VAL_LENGTH] = {0};
+-        perfGetPropExtn(ADPF_DEBUG_PROP, debugEnable, PROP_VAL_LENGTH, "0");
+-        mDebug = atoi(debugEnable) == 1;
+-    }
+-    dlclose(perfClientLibHandle);
++PowerHintSessionImpl::~PowerHintSessionImpl() {
++    close();
+ }
+ 
+-PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos){
+-    mUid = uid;
+-    mTgid = tgid;
+-    mHandle = -1;
+-    mBoostSum = 0;
+-    mLastAction = -1;
+-
+-    mThreadIds = threadIds;
+-    mNumPowerEfficiencyThreads = 0;
+-    mPowerEfficiencyMode = false;
+-    mDebug = false;
+-    getPerfProperties();
+-
+-    mTargetWorkDurationNanos = -1;
+-    mThresholdNanos = -1;
+-    mConsecutiveDownCount = 0;
+-    mTLBHandle = -1;
+-    mTLBoostSum = 0;
+-    mIsTopAppGame = false;
+-    updateTargetWorkDuration(durationNanos); // mTargetWorkDurationNanos, mThresholdNanos
+-    setSessionActivity(this, true);
++uint32_t PowerHintSessionImpl::uclampCeilingLocked() const {
++    return (mTag == SessionTag::SURFACEFLINGER) ? 720U : 640U;
+ }
+ 
+-PowerHintSessionImpl::~PowerHintSessionImpl(){
+-    close();
++uint32_t PowerHintSessionImpl::uclampLoadUpLocked() const {
++    return (mTag == SessionTag::SURFACEFLINGER) ? 560U : 420U;
+ }
+ 
+-void PowerHintSessionImpl::releaseLowCpuUtil() {
+-    for(int i = 0; i < mNumPowerEfficiencyThreads; i++) {
+-        if(mThreadIds[i] == 0)
+-            continue;
+-
+-        // TODO: Relegate(EngineHints::EH_HIGH_CPUUTIL, mTopAppName, mThreadIds[i], 0);
+-        if(mDebug) LOG(INFO) << "Released low cpu util hint for thread " << mThreadIds[i];
++void PowerHintSessionImpl::resetThreadsUclampLocked(const std::vector<int32_t>& tids) {
++    for (int32_t tid : tids) {
++        setThreadUclamp(tid, 0, kUclampMaxDefault);
+     }
+-    mNumPowerEfficiencyThreads = 0;
+ }
+ 
+-void PowerHintSessionImpl::hintLowCpuUtil() {
+-    int count = 0;
+-    for(auto it = mThreadIds.begin(); it != mThreadIds.end() && count < MAX_THREADS; ++it) {
+-        if(*it == 0)
+-            continue;
++void PowerHintSessionImpl::applyUclampLocked(uint32_t uclampMin, uint32_t uclampMax, bool force) {
++    const uint32_t clampedMax = std::min(uclampMax, kUclampMaxDefault);
++    const uint32_t clampedMin = std::min(uclampMin, clampedMax);
+ 
+-        // TODO: Relegate(EngineHints::EH_HIGH_CPUUTIL, mTopAppName, *it, 2);
+-        if(mDebug) LOG(INFO) << "Set thread " << *it << " to prefer power efficiency";
+-        ++count;
++    const bool crossedZero = (clampedMin == 0) != (mAppliedUclampMin == 0);
++    const uint32_t delta = (clampedMin > mAppliedUclampMin)
++                                   ? (clampedMin - mAppliedUclampMin)
++                                   : (mAppliedUclampMin - clampedMin);
++    if (!force && !crossedZero && clampedMax == mAppliedUclampMax && delta < kUclampStepHysteresis) {
++        return;
+     }
+-    mNumPowerEfficiencyThreads = count;
+-}
+ 
+-double PowerHintSessionImpl::nextSupportedFPS(double fps) {
+-    const std::vector<double> supportedFPS = {30.0, 60.0, 90.0, 120.0, 144.0};
+-    auto it = std::lower_bound(supportedFPS.begin(), supportedFPS.end(), fps);
+-    if (it == supportedFPS.end()) {
+-        it = supportedFPS.end()-1;
++    for (int32_t tid : mThreadIds) {
++        setThreadUclamp(tid, clampedMin, clampedMax);
+     }
+-    if(mDebug) LOG(INFO) << "Supported FPS: " << *it << " for requested FPS: " << fps;
+-    return *it;
++    mAppliedUclampMin = clampedMin;
++    mAppliedUclampMax = clampedMax;
+ }
+ 
+-ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_targetDurationNanos){
+-    // TODO: top app is game check
+-    LOG(INFO) << "PowerHintSessionImpl::updateTargetWorkDuration: " << in_targetDurationNanos;
+-    if(in_targetDurationNanos <= 0) {
+-        LOG(ERROR) << "Invalid target work duration";
++ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t targetDurationNanos) {
++    if (targetDurationNanos <= 0) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+-    mTargetWorkDurationNanos = in_targetDurationNanos;
+-    mThresholdNanos = mTargetWorkDurationNanos - (mTargetWorkDurationNanos/8);
+-    double durationInSeconds = static_cast<double>(mTargetWorkDurationNanos)/1'000'000'000.0;
+-    double calculatedFps = 1.0/durationInSeconds;
+-    double supportedFps = nextSupportedFPS(calculatedFps);
+-    // TODO: Relegate(EngineHints::EH_RENDER_RATE, mTopAppName, supportedFps, 1);
+-    // TODO: TFPS
++    std::lock_guard<std::mutex> lock(mLock);
++    mTargetWorkDurationNanos = targetDurationNanos;
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(const std::vector<::aidl::android::hardware::power::WorkDuration>& in_durations){
+-    // TODO: top app is game check
+-    LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: ";
+-    int64_t targetWorkDurationNanos = mTargetWorkDurationNanos;
+-    if(targetWorkDurationNanos == -1 || in_durations.empty()) {
++ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
++        const std::vector<WorkDuration>& durations) {
++    if (durations.empty()) {
++        return ndk::ScopedAStatus::ok();
++    }
++
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mClosed || !mActive || mTargetWorkDurationNanos <= 0) {
+         return ndk::ScopedAStatus::ok();
+     }
+-    int64_t actualWorkDurationNanos = in_durations[0].durationNanos;
+-    for(const auto& duration : in_durations) {
+-        if (duration.durationNanos > actualWorkDurationNanos) {
+-            actualWorkDurationNanos = duration.durationNanos;
++
++    int64_t actualNanos = 0;
++    for (const auto& d : durations) {
++        const int64_t sample = (d.cpuDurationNanos > 0) ? d.cpuDurationNanos : d.durationNanos;
++        if (sample > actualNanos) {
++            actualNanos = sample;
+         }
+     }
+-    if(mDebug) LOG(INFO) << "actual = " << actualWorkDurationNanos << " ns, target = " << targetWorkDurationNanos << " ns, last_boost = " << mTLBoostSum;
+-    if(actualWorkDurationNanos >= mThresholdNanos) {
+-        taskLoadBoost(LOAD_UP);
+-        mConsecutiveDownCount = 0;
++    if (actualNanos <= 0) {
++        return ndk::ScopedAStatus::ok();
++    }
++
++    const int64_t nowNs = steadyNowNs();
++    if (mLastReportNs != 0 && (nowNs - mLastReportNs) > kStaleSessionTimeoutNs) {
++        mIntegralError = 0.0;
++        mConsecutiveJank = 0;
+     }
+-    else {
+-        if(mConsecutiveDownCount < 3) {
+-            mConsecutiveDownCount++;
+-        }
+-        if(mConsecutiveDownCount >= 3) {
+-            taskLoadBoost(LOAD_DOWN);
++    mLastReportNs = nowNs;
++
++    if (mPowerEfficiencyMode) {
++        mCurrentUclampMin = 0;
++        applyUclampLocked(0, kUclampMaxEfficiency, false);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    const double target = static_cast<double>(mTargetWorkDurationNanos);
++    const double err = (static_cast<double>(actualNanos) - target) / target;
++    const uint32_t ceiling = uclampCeilingLocked();
++
++    if (err > 0.0) {
++        if (mConsecutiveJank < 12) {
++            ++mConsecutiveJank;
+         }
++        mIntegralError = std::clamp(mIntegralError + err, 0.0, 2.5);
++        const double heuristic =
++                (mConsecutiveJank >= 6) ? 180.0 : ((mConsecutiveJank >= 2) ? 90.0 : 0.0);
++        const double desired =
++                static_cast<double>(mCurrentUclampMin) + (err * 320.0) + (mIntegralError * 90.0) +
++                heuristic;
++        mCurrentUclampMin = static_cast<uint32_t>(
++                std::clamp(std::lround(desired), 0L, static_cast<long>(ceiling)));
++    } else if (err > -0.08) {
++        mConsecutiveJank = 0;
++        mIntegralError *= 0.85;
++    } else {
++        mConsecutiveJank = 0;
++        mIntegralError = std::max(0.0, mIntegralError + err * 0.5);
++        const double desired = static_cast<double>(mCurrentUclampMin) + (err * 110.0);
++        mCurrentUclampMin = static_cast<uint32_t>(
++                std::clamp(std::lround(desired), 0L, static_cast<long>(ceiling)));
++    }
++
++    applyUclampLocked(mCurrentUclampMin, kUclampMaxDefault, false);
++
++    if (mDebug) {
++        LOG(INFO) << "ADPF sid=" << mSessionId << " tag=" << static_cast<int>(mTag)
++                  << " actual=" << actualNanos << " target=" << mTargetWorkDurationNanos
++                  << " uclamp_min=" << mAppliedUclampMin;
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+-ndk::ScopedAStatus PowerHintSessionImpl::pause(){
+-    LOG(INFO) << "PowerHintSessionImpl::pause ";
+-    if(isSessionAlive(this)) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+-        setSessionActivity(this, false);
++
++ndk::ScopedAStatus PowerHintSessionImpl::pause() {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mClosed) {
++        return ndk::ScopedAStatus::ok();
+     }
++    mActive = false;
++    mIntegralError = 0.0;
++    mConsecutiveJank = 0;
++    mCurrentUclampMin = 0;
++    applyUclampLocked(0, kUclampMaxDefault, true);
+     return ndk::ScopedAStatus::ok();
+ }
+-ndk::ScopedAStatus PowerHintSessionImpl::resume(){
+-    LOG(INFO) << "PowerHintSessionImpl::resume ";
+-    if(isSessionAlive(this)) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESUME);
+-        setSessionActivity(this, true);
++
++ndk::ScopedAStatus PowerHintSessionImpl::resume() {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mClosed) {
++        return ndk::ScopedAStatus::ok();
+     }
++    mActive = true;
++    mLastReportNs = steadyNowNs();
++    const uint32_t targetMax = mPowerEfficiencyMode ? kUclampMaxEfficiency : kUclampMaxDefault;
++    const uint32_t targetMin = mPowerEfficiencyMode ? 0U : kUclampResumeFloor;
++    mCurrentUclampMin = targetMin;
++    applyUclampLocked(targetMin, targetMax, true);
+     return ndk::ScopedAStatus::ok();
+ }
+-ndk::ScopedAStatus PowerHintSessionImpl::close(){
+-    LOG(INFO) << "PowerHintSessionImpl::close ";
+-    if(isSessionAlive(this)) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+-        taskLoadBoost(LOAD_RESET);
+-        releaseLowCpuUtil();
+-        mThreadIds.clear();
+-
+-        mSessionLock.lock();
+-        mPowerHintSessions.erase(this);
+-        mSessionLock.unlock();
++
++ndk::ScopedAStatus PowerHintSessionImpl::close() {
++    bool shouldUnregister = false;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        if (!mClosed) {
++            mClosed = true;
++            mActive = false;
++            mIntegralError = 0.0;
++            mConsecutiveJank = 0;
++            mCurrentUclampMin = 0;
++            resetThreadsUclampLocked(mThreadIds);
++            mAppliedUclampMin = 0;
++            mAppliedUclampMax = kUclampMaxDefault;
++            mThreadIds.clear();
++            shouldUnregister = true;
++        }
++    }
++    if (shouldUnregister) {
++        unregisterSession(mSessionId);
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+-ndk::ScopedAStatus PowerHintSessionImpl::sendHint(aidl::android::hardware::power::SessionHint hint){
+-    LOG(INFO) << "PowerHintSessionImpl::sendHint ";
+-    if(!isSessionActive(this))
++
++ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mClosed || !mActive) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+-    switch(hint)
+-    {
+-        case aidl::android::hardware::power::SessionHint::CPU_LOAD_UP:
+-            perfBoost(20, LOAD_UP);
+-            break;
+-        case aidl::android::hardware::power::SessionHint::CPU_LOAD_DOWN:
+-            perfBoost(-20, LOAD_DOWN);
++    }
++
++    const uint32_t ceiling = uclampCeilingLocked();
++    switch (hint) {
++        case SessionHint::CPU_LOAD_UP:
++            if (!mPowerEfficiencyMode) {
++                mCurrentUclampMin = std::min(ceiling, std::max(mCurrentUclampMin, uclampLoadUpLocked()));
++                applyUclampLocked(mCurrentUclampMin, kUclampMaxDefault, true);
++            }
+             break;
+-        case aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET:
+-            perfBoost(0, LOAD_RESET);
++        case SessionHint::CPU_LOAD_DOWN:
++        case SessionHint::POWER_EFFICIENCY:
++            mCurrentUclampMin = (mCurrentUclampMin > 120U) ? (mCurrentUclampMin - 120U) : 0U;
++            mIntegralError *= 0.5;
++            applyUclampLocked(mCurrentUclampMin,
++                              mPowerEfficiencyMode ? kUclampMaxEfficiency : kUclampMaxDefault,
++                              false);
+             break;
+-        case aidl::android::hardware::power::SessionHint::CPU_LOAD_RESUME:
+-            perfBoost(0, LOAD_RESUME);
++        case SessionHint::CPU_LOAD_RESET:
++            mCurrentUclampMin = 0;
++            mIntegralError = 0.0;
++            mConsecutiveJank = 0;
++            applyUclampLocked(0, mPowerEfficiencyMode ? kUclampMaxEfficiency : kUclampMaxDefault,
++                              true);
+             break;
+-        case aidl::android::hardware::power::SessionHint::POWER_EFFICIENCY:
+-            perfBoost(-20, LOAD_DOWN);
++        case SessionHint::CPU_LOAD_RESUME:
++            if (!mPowerEfficiencyMode) {
++                mCurrentUclampMin = std::max(mCurrentUclampMin, kUclampResumeFloor);
++                applyUclampLocked(mCurrentUclampMin, kUclampMaxDefault, true);
++            }
+             break;
+         default:
+             break;
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+-ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& threadIds){
+-    LOG(INFO) << "PowerHintSessionImpl::setThreads " << printThreads(threadIds, static_cast<int>(threadIds.size()));
+-    if (threadIds.size() == 0) {
+-        LOG(ERROR) << "Threads list is empty";
++
++ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& threadIds) {
++    if (threadIds.empty()) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+-    mThreadIds = threadIds;
+-
+-    // reset task load boost
+-    mConsecutiveDownCount = 0;
+-    taskLoadBoost(LOAD_RESET);
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mClosed) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
++    }
+ 
+-    // reset session hint
+-    if(mPowerEfficiencyMode) setMode(aidl::android::hardware::power::SessionMode::POWER_EFFICIENCY, mPowerEfficiencyMode);
++    resetThreadsUclampLocked(mThreadIds);
++    const size_t n = std::min(threadIds.size(), kMaxTrackedThreads);
++    mThreadIds.assign(threadIds.begin(), threadIds.begin() + n);
++    mIntegralError = 0.0;
++    mConsecutiveJank = 0;
++    mAppliedUclampMin = 0;
++    mAppliedUclampMax = kUclampMaxDefault;
++    if (mActive) {
++        const uint32_t targetMax = mPowerEfficiencyMode ? kUclampMaxEfficiency : kUclampMaxDefault;
++        const uint32_t targetMin = mPowerEfficiencyMode ? 0U : mCurrentUclampMin;
++        applyUclampLocked(targetMin, targetMax, true);
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power::SessionMode mode, bool enabled) {
+-    // TODO: top app is game check
+-    switch(mode) {
+-        case aidl::android::hardware::power::SessionMode::POWER_EFFICIENCY:
+-            LOG(INFO) << "PowerHintSessionImpl::setMode: mode = POWER_EFFICIENCY, enabled = " << enabled;
+-            releaseLowCpuUtil();
+-            if(enabled) {
+-                hintLowCpuUtil();
++ndk::ScopedAStatus PowerHintSessionImpl::setMode(SessionMode mode, bool enabled) {
++    switch (mode) {
++        case SessionMode::POWER_EFFICIENCY: {
++            std::lock_guard<std::mutex> lock(mLock);
++            if (mClosed) {
++                return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+             }
+             mPowerEfficiencyMode = enabled;
++            if (mActive) {
++                if (enabled) {
++                    mCurrentUclampMin = 0;
++                    mIntegralError = 0.0;
++                    applyUclampLocked(0, kUclampMaxEfficiency, true);
++                } else {
++                    applyUclampLocked(mCurrentUclampMin, kUclampMaxDefault, true);
++                }
++            }
+             return ndk::ScopedAStatus::ok();
++        }
+         default:
+-            LOG(ERROR) << "PowerHintSessionImpl::setMode: Unsupported mode = " << static_cast<int>(mode);
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+-	return ndk::ScopedAStatus::ok();
+ }
+ 
+-ndk::ScopedAStatus PowerHintSessionImpl::getSessionConfig(aidl::android::hardware::power::SessionConfig* _aidl_return) {
+-    _aidl_return->id = 1;
++ndk::ScopedAStatus PowerHintSessionImpl::getSessionConfig(SessionConfig* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    _aidl_return->id = mSessionId;
+     return ndk::ScopedAStatus::ok();
+-}
+\ No newline at end of file
++}
+diff --git a/PowerHintSession.h b/PowerHintSession.h
+index d01b5cc..27ed20a 100644
+--- a/PowerHintSession.h
++++ b/PowerHintSession.h
+@@ -1,33 +1,41 @@
+ /*
+-* Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+-* SPDX-License-Identifier: BSD-3-Clause-Clear
+-*/
++ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
++ * SPDX-License-Identifier: BSD-3-Clause-Clear
++ */
+ 
+ #ifndef __POWERHINTSESSION__
+ #define __POWERHINTSESSION__
+ 
+-#include <unordered_map>
+-#include <set>
+-#include <mutex>
+-#include <aidl/android/hardware/power/WorkDuration.h>
++#include <aidl/android/hardware/power/BnPowerHintSession.h>
++#include <aidl/android/hardware/power/ChannelMessage.h>
++#include <aidl/android/hardware/power/SessionConfig.h>
+ #include <aidl/android/hardware/power/SessionHint.h>
+ #include <aidl/android/hardware/power/SessionMode.h>
+-#include <aidl/android/hardware/power/BnPowerHintSession.h>
++#include <aidl/android/hardware/power/SessionTag.h>
++#include <aidl/android/hardware/power/WorkDuration.h>
+ 
+-enum LOAD_TYPE {
+-    LOAD_UP,
+-    LOAD_DOWN,
+-    LOAD_RESET,
+-    LOAD_RESUME
+-};
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(
++        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
++        aidl::android::hardware::power::SessionTag tag =
++                aidl::android::hardware::power::SessionTag::OTHER);
++
++void dispatchSessionChannelMessage(int32_t tgid, int32_t uid,
++                                   const aidl::android::hardware::power::ChannelMessage& msg);
+ 
+-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+ int64_t getSessionPreferredRate();
+ 
+-class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintSession{
++class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintSession {
+ public:
+-    explicit PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+-    ~PowerHintSessionImpl();
++    explicit PowerHintSessionImpl(int32_t tgid, int32_t uid,
++                                  const std::vector<int32_t>& threadIds, int64_t durationNanos,
++                                  aidl::android::hardware::power::SessionTag tag);
++    ~PowerHintSessionImpl() override;
++
+     ndk::ScopedAStatus updateTargetWorkDuration(int64_t targetDurationNanos) override;
+     ndk::ScopedAStatus reportActualWorkDuration(
+             const std::vector<aidl::android::hardware::power::WorkDuration>& durations) override;
+@@ -36,35 +44,40 @@ public:
+     ndk::ScopedAStatus close() override;
+     ndk::ScopedAStatus sendHint(aidl::android::hardware::power::SessionHint hint) override;
+     ndk::ScopedAStatus setThreads(const std::vector<int32_t>& threadIds) override;
+-    ndk::ScopedAStatus setMode(aidl::android::hardware::power::SessionMode mode, bool enabled) override;
+-    ndk::ScopedAStatus getSessionConfig(aidl::android::hardware::power::SessionConfig* _aidl_return) override;
+-    double nextSupportedFPS(double fps);
+-    bool perfBoost(int boostVal, int hintType);
+-    bool taskLoadBoost(int loadType);
+-    void getPerfProperties();
+-    void hintLowCpuUtil();
+-    void releaseLowCpuUtil();
+-    void resetBoost();
++    ndk::ScopedAStatus setMode(aidl::android::hardware::power::SessionMode mode,
++                               bool enabled) override;
++    ndk::ScopedAStatus getSessionConfig(
++            aidl::android::hardware::power::SessionConfig* _aidl_return) override;
++
++    int32_t sessionId() const { return mSessionId; }
++    int32_t tgid() const { return mTgid; }
++    int32_t uid() const { return mUid; }
++
+ private:
+-    int32_t mUid;
+-    int32_t mTgid;
+-    int mHandle;
+-    int mBoostSum;
+-    int mLastAction;
++    void applyUclampLocked(uint32_t uclampMin, uint32_t uclampMax, bool force);
++    void resetThreadsUclampLocked(const std::vector<int32_t>& tids);
++    uint32_t uclampCeilingLocked() const;
++    uint32_t uclampLoadUpLocked() const;
+ 
++    const int32_t mSessionId;
++    const int32_t mUid;
++    const int32_t mTgid;
++    const aidl::android::hardware::power::SessionTag mTag;
++
++    std::mutex mLock;
+     std::vector<int32_t> mThreadIds;
+-    int mNumPowerEfficiencyThreads;
++    bool mActive;
++    bool mClosed;
+     bool mPowerEfficiencyMode;
+-    bool mDebug; // <Prop Name="vendor.debug.enable.adpf" Value="1">
++    bool mDebug;
+ 
+     int64_t mTargetWorkDurationNanos;
+-    int64_t mThresholdNanos;
+-    int mConsecutiveDownCount;
+-    int mTLBHandle;
+-    int mTLBoostSum;
+-
+-    // TODO: get info from Qape and WLC
+-    std::string mTopAppName;
+-    bool mIsTopAppGame;
++    int64_t mLastReportNs;
++    double mIntegralError;
++    int mConsecutiveJank;
++    uint32_t mCurrentUclampMin;
++    uint32_t mAppliedUclampMin;
++    uint32_t mAppliedUclampMax;
+ };
+-#endif /* __POWERHINTSESSION__ */
+\ No newline at end of file
++
++#endif /* __POWERHINTSESSION__ */
+diff --git a/android.hardware.power-service.rc b/android.hardware.power-service.rc
+index 7885506..1ddfd94 100644
+--- a/android.hardware.power-service.rc
++++ b/android.hardware.power-service.rc
+@@ -2,3 +2,4 @@ service vendor.power /vendor/bin/hw/android.hardware.power-service
+     class hal
+     user system
+     group system
++    capabilities SYS_NICE
+diff --git a/config/sun/powerhint.xml b/config/sun/powerhint.xml
+index bdf8861..79e221a 100644
+--- a/config/sun/powerhint.xml
++++ b/config/sun/powerhint.xml
+@@ -12,10 +12,15 @@
+             Id="0x00001203" Enable="true" Target="sun,tuna"
+             Resources="" />
+ 
+-        <!--sustained performance-->
++        <!--sustained performance (Gold ~2.30 GHz / Prime ~2.90 GHz caps)-->
+         <Config
+-            Id="0x00001206" Enable="true" Target="sun,tuna"
+-            Resources=""/>
++            Id="0x00001206" Enable="true" Target="sun,tuna" Timeout="0"
++            Resources="0x40804000, 0x900, 0x40804200, 0xB50"/>
++
++        <!--expensive rendering (Adreno 830 GPU floor during blur/heavy composition)-->
++        <Config
++            Id="0x000010A5" Enable="true" Target="sun,tuna" Timeout="0"
++            Resources="0x42804000, 0x6"/>
+ 
+         <!--vr mode-->
+         <Config
+diff --git a/power-common.c b/power-common.c
+index 21a6d69..5a2da9f 100644
+--- a/power-common.c
++++ b/power-common.c
+@@ -30,6 +30,7 @@
+ #define LOG_NIDEBUG 0
+ 
+ #include <errno.h>
++#include <pthread.h>
+ #include <string.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -50,6 +51,7 @@
+ 
+ static struct hint_handles handles[NUM_HINTS];
+ static int handleER = 0;
++static pthread_mutex_t sCommonHintLock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ void power_init()
+ {
+@@ -94,6 +96,7 @@ void power_hint(power_hint_t hint, void *data)
+         //fall through below, hints will fail if not defined in powerhint.xml
+         case POWER_HINT_SUSTAINED_PERFORMANCE:
+         case POWER_HINT_VIDEO_ENCODE:
++            pthread_mutex_lock(&sCommonHintLock);
+             if (data) {
+                 if (handles[hint].ref_count == 0)
+                     handles[hint].handle = perf_hint_enable((AOSP_DELTA + hint), 0);
+@@ -110,6 +113,7 @@ void power_hint(power_hint_t hint, void *data)
+                 }
+                 else
+                     ALOGE("Lock for hint: %X was not acquired, cannot be released", hint);
++            pthread_mutex_unlock(&sCommonHintLock);
+         break;
+         default:
+         break;
+@@ -118,18 +122,30 @@ void power_hint(power_hint_t hint, void *data)
+ 
+ bool is_expensive_rendering_supported() {
+     char property[PROPERTY_VALUE_MAX];
++#ifdef SUN_POWER_HAL
++    strlcpy(property, perf_get_property("vendor.perf.expensive_rendering", "1").value,
++            PROPERTY_VALUE_MAX);
++#else
+     strlcpy(property, perf_get_property("vendor.perf.expensive_rendering", "0").value,
+             PROPERTY_VALUE_MAX);
++#endif
+     return atoi(property) == 1 ? true : false;
+ }
+ 
+ void set_expensive_rendering(bool enabled)
+ {
+-    if (enabled) {
+-        handleER = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
+-    } else if (handleER > 0) {
++    pthread_mutex_lock(&sCommonHintLock);
++    if (handleER > 0) {
+         release_request(handleER);
++        handleER = 0;
++    }
++    if (enabled) {
++        int h = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
++        if (h > 0) {
++            handleER = h;
++        }
+     }
++    pthread_mutex_unlock(&sCommonHintLock);
+ }
+ 
+ int __attribute__ ((weak)) set_interactive_override(int on)
+diff --git a/power-sun.c b/power-sun.c
+new file mode 100644
+index 0000000..c993c4f
+--- /dev/null
++++ b/power-sun.c
+@@ -0,0 +1,69 @@
++/*
++ * SM8750 (sun) PowerHAL overrides using MPCTLv3 hints from perfboostsconfig.xml
++ * SPDX-License-Identifier: BSD-3-Clause-Clear
++ */
++
++#include <pthread.h>
++#include <stdint.h>
++
++#define LOG_TAG "QTI PowerHAL"
++#include <utils/Log.h>
++#include <hardware/power.h>
++
++#include "power-common.h"
++#include "utils.h"
++
++#define SUN_HINT_FIRST_LAUNCH 0x00001081
++#define SUN_HINT_TOUCH_BOOST  0x00001085
++#define SUN_LAUNCH_TIMEOUT_MS 1500
++#define SUN_INTERACT_DEF_MS   500
++#define SUN_INTERACT_MIN_MS   80
++#define SUN_INTERACT_MAX_MS   2000
++
++static pthread_mutex_t sSunHintLock = PTHREAD_MUTEX_INITIALIZER;
++static int sLaunchHandle = 0;
++static int sInteractHandle = 0;
++
++int power_hint_override(power_hint_t hint, void *data) {
++    if (hint == POWER_HINT_LAUNCH) {
++        pthread_mutex_lock(&sSunHintLock);
++        if (sLaunchHandle > 0) {
++            release_request(sLaunchHandle);
++            sLaunchHandle = 0;
++        }
++        if (data != NULL) {
++            int h = perf_hint_enable_with_type(SUN_HINT_FIRST_LAUNCH, SUN_LAUNCH_TIMEOUT_MS, 1);
++            if (h > 0) {
++                sLaunchHandle = h;
++            }
++        }
++        pthread_mutex_unlock(&sSunHintLock);
++        return HINT_HANDLED;
++    }
++
++    if (hint == POWER_HINT_INTERACTION) {
++        int32_t duration = (data != NULL) ? *(const int32_t *)data : SUN_INTERACT_DEF_MS;
++        pthread_mutex_lock(&sSunHintLock);
++        if (sInteractHandle > 0) {
++            release_request(sInteractHandle);
++            sInteractHandle = 0;
++        }
++        if (duration >= 0) {
++            if (duration == 0) {
++                duration = SUN_INTERACT_DEF_MS;
++            } else if (duration < SUN_INTERACT_MIN_MS) {
++                duration = SUN_INTERACT_MIN_MS;
++            } else if (duration > SUN_INTERACT_MAX_MS) {
++                duration = SUN_INTERACT_MAX_MS;
++            }
++            int h = perf_hint_enable_with_type(SUN_HINT_TOUCH_BOOST, duration, 1);
++            if (h > 0) {
++                sInteractHandle = h;
++            }
++        }
++        pthread_mutex_unlock(&sSunHintLock);
++        return HINT_HANDLED;
++    }
++
++    return HINT_NONE;
++}
+diff --git a/utils.c b/utils.c
+index d9ecb84..c6ab554 100644
+--- a/utils.c
++++ b/utils.c
+@@ -259,9 +259,7 @@ int interaction_with_handle(int lock_handle, int duration, int num_args, int opt
+     return lock_handle;
+ }
+ 
+-//this is interaction_with_handle using perf_hint instead of
+-//perf_lock_acq
+-int perf_hint_enable(int hint_id , int duration)
++int perf_hint_enable_with_type(int hint_id, int duration, int type)
+ {
+     int lock_handle = 0;
+ 
+@@ -270,14 +268,21 @@ int perf_hint_enable(int hint_id , int duration)
+ 
+     if (qcopt_handle) {
+         if (perf_hint) {
+-            lock_handle = perf_hint(hint_id, pkg, duration, -1);
++            lock_handle = perf_hint(hint_id, pkg, duration, type);
+             if (lock_handle == -1)
+-                ALOGE("Failed to acquire lock for hint_id: %X.", hint_id);
++                ALOGE("Failed to acquire lock for hint_id: %X type: %d.", hint_id, type);
+         }
+     }
+     return lock_handle;
+ }
+ 
++//this is interaction_with_handle using perf_hint instead of
++//perf_lock_acq
++int perf_hint_enable(int hint_id , int duration)
++{
++    return perf_hint_enable_with_type(hint_id, duration, -1);
++}
++
+ 
+ void release_request(int lock_handle) {
+     if (qcopt_handle && perf_lock_rel)
+diff --git a/utils.h b/utils.h
+index 71ef1fc..76021ee 100644
+--- a/utils.h
++++ b/utils.h
+@@ -56,6 +56,7 @@ void undo_hint_action(int hint_id);
+ void release_request(int lock_handle);
+ int interaction_with_handle(int lock_handle, int duration, int num_args, int opt_list[]);
+ int perf_hint_enable(int hint_id, int duration);
++int perf_hint_enable_with_type(int hint_id, int duration, int type);
+ PropVal perf_get_property(const char *prop , const char *def_val);
+ 
+ #ifdef __cplusplus

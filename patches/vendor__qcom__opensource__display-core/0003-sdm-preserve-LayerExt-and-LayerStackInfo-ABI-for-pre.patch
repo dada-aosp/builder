@@ -1,0 +1,112 @@
+From 7eb3d79fae4b51990a40ea87df5ecf1fb3ddea82 Mon Sep 17 00:00:00 2001
+From: lonekite <liuk@pm.me>
+Date: Wed, 23 Dec 2026 06:09:37 +0800
+Subject: [PATCH 3/4] sdm: preserve LayerExt and LayerStackInfo ABI for
+ prebuilt libsdmextension
+
+Prebuilt libsdmextension.so shipped in Xiaomi 15 stock vendor firmware
+(OS4.0.5.0.XOCCNXM / OS4.0.8.0.XOCEUXM) predates the CLO rgba_split
+struct additions. Keep LayerExt at 24 bytes and LayerStackInfo free of
+rgba_split_enable so HWLayersInfo::layer_exts and DispLayerStack match
+the prebuilt binary layout, and return kErrorNotSupported from
+DisplayBase::SetRGBASplit.
+---
+ sdm/include/private/hw_info_types.h |  2 --
+ sdm/libs/core/display_base.cpp      | 12 ++----------
+ sdm/libs/core/display_builtin.cpp   |  1 -
+ sdm/libs/dal/hw_device_drm.cpp      | 13 -------------
+ 4 files changed, 2 insertions(+), 26 deletions(-)
+
+diff --git a/sdm/include/private/hw_info_types.h b/sdm/include/private/hw_info_types.h
+index 85b5c66..7a1304e 100644
+--- a/sdm/include/private/hw_info_types.h
++++ b/sdm/include/private/hw_info_types.h
+@@ -962,7 +962,6 @@ struct RCLayersInfo {
+ 
+ struct LayerExt {
+   std::vector<LayerRect> excl_rects = {};  // list of exclusion rects
+-  int32_t rgba_split = 0;                  // AGBR in order BIT(3) BIT(2) BIT(1) BIT(0)
+ };
+ 
+ typedef std::tuple<std::string, int32_t, int8_t> FetchResource;
+@@ -1111,7 +1110,6 @@ struct LayerStackInfo {
+   CacConfig cac_config = {};
+   Handle comp_stack = nullptr;
+   SelfRefreshState self_refresh_state = kSelfRefreshNone;
+-  int32_t rgba_split_enable = 0;
+ };
+ 
+ struct HWLayersInfo {
+diff --git a/sdm/libs/core/display_base.cpp b/sdm/libs/core/display_base.cpp
+index 271023d..134e623 100644
+--- a/sdm/libs/core/display_base.cpp
++++ b/sdm/libs/core/display_base.cpp
+@@ -838,7 +838,6 @@ DisplayError DisplayBase::BuildLayerStackStats(LayerStack *layer_stack) {
+   stack_info.gpu_target_index = -1;
+   stack_info.stitch_target_index = -1;
+   stack_info.noise_layer_index = -1;
+-  stack_info.rgba_split_enable = rgba_split_enable_;
+ 
+   disp_layer_stack_->stack = layer_stack;
+   stack_info.common_info.flags = layer_stack->flags;
+@@ -5261,15 +5260,8 @@ DisplayError DisplayBase::ValidateExtendedDisplayResolutions(
+   return kErrorNone;
+ }
+ 
+-DisplayError DisplayBase::SetRGBASplit(int enable) {
+-  ClientLock lock(disp_mutex_);
+-
+-  DLOGI("RGBASplit enable: %d on display %d-%d", enable, display_id_, display_type_);
+-  rgba_split_enable_ = enable;
+-  validated_ = false;
+-  event_handler_->Refresh();
+-
+-  return kErrorNone;
++DisplayError DisplayBase::SetRGBASplit(int /*enable*/) {
++  return kErrorNotSupported;
+ }
+ 
+ }  // namespace sdm
+diff --git a/sdm/libs/core/display_builtin.cpp b/sdm/libs/core/display_builtin.cpp
+index b9f400b..5afe123 100644
+--- a/sdm/libs/core/display_builtin.cpp
++++ b/sdm/libs/core/display_builtin.cpp
+@@ -3021,7 +3021,6 @@ DisplayError DisplayBuiltIn::BuildLayerStackStats(LayerStack *layer_stack) {
+   stack_info.wide_color_primaries.clear();
+   stack_info.enable_cac = enable_cac_;
+   stack_info.cac_config = cac_config_;
+-  stack_info.rgba_split_enable = rgba_split_enable_;
+ 
+   int index = 0;
+   for (auto &layer : layers) {
+diff --git a/sdm/libs/dal/hw_device_drm.cpp b/sdm/libs/dal/hw_device_drm.cpp
+index 849e93f..ef4e398 100644
+--- a/sdm/libs/dal/hw_device_drm.cpp
++++ b/sdm/libs/dal/hw_device_drm.cpp
+@@ -110,7 +110,6 @@ using sde_drm::DRMOps;
+ using sde_drm::DRMPowerMode;
+ using sde_drm::DRMPPFeatureInfo;
+ using sde_drm::DRMRect;
+-using sde_drm::DRMReserveColor;
+ using sde_drm::DRMRotation;
+ using sde_drm::DRMSecureMode;
+ using sde_drm::DRMSecurityLevel;
+@@ -1864,18 +1863,6 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
+           drm_atomic_intf_->Perform(DRMOps::PLANE_SET_BLEND_TYPE, pipe_id, blending);
+ 
+           drm_atomic_intf_->Perform(DRMOps::PLANE_SET_COLOR_MASK_OVERRIDE, pipe_id, 0x0);
+-          if (hw_layers_info->layer_exts.size() && hw_layers_info->layer_exts.at(i).rgba_split) {
+-            DLOGI_IF(kTagDriverConfig,
+-                     "RGBA Split Layer[%d] Blend(curr) = %d being set to opaque,"
+-                     " rgba_split = %d",
+-                     i, blending, hw_layers_info->layer_exts.at(i).rgba_split);
+-            drm_atomic_intf_->Perform(DRMOps::PLANE_SET_BLEND_TYPE, pipe_id, DRMBlendType::OPAQUE);
+-            drm_atomic_intf_->Perform(DRMOps::PLANE_SET_ALPHA, pipe_id, 0xffff);
+-            if (hw_layers_info->layer_exts.at(i).rgba_split == UINT32(DRMReserveColor::ALPHA)) {
+-              drm_atomic_intf_->Perform(DRMOps::PLANE_SET_COLOR_MASK_OVERRIDE, pipe_id,
+-                                        DRMReserveColor::ALPHA);
+-            }
+-          }
+ 
+           DRMRect src = {};
+           SetRect(pipe_info->src_roi, &src);
