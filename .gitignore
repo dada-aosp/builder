@@ -1,0 +1,9 @@
+config/local.env
+out/
+*.pk8
+*.pem
+*.x509.pem
+__pycache__/
+*.pyc
+.pytest_cache/
+.agent/
