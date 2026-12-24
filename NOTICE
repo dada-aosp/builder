@@ -1,0 +1,30 @@
+dada-aosp builder
+Copyright (C) 2026 dada-aosp
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE),
+except for patches under patches/ that modify upstream repositories under their
+respective licenses.
+
+Upstream attribution:
+
+1. Qualcomm CodeLinaro and Android Open Source Project
+   - https://git.codelinaro.org/clo/la
+   - https://source.android.com
+
+   Patches under patches/ target upstream CodeLinaro and AOSP repositories and
+   retain the license headers of the files they modify (Apache-2.0,
+   BSD-3-Clause, or BSD-3-Clause-Clear). A few Soong and Make build files carry
+   no license header.
+
+2. Xiaomi 15 LineageOS bring-up and The LineageOS Project
+   - https://github.com/xiaomi-dada/device_xiaomi_dada
+   - https://github.com/xiaomi-dada/device_xiaomi_sm8750-common
+   - https://github.com/xiaomi-dada/android_hardware_xiaomi
+   - https://github.com/xiaomi-dada/android_kernel_xiaomi_sm8750
+   - https://github.com/xiaomi-dada/android_kernel_xiaomi_sm8750-devicetrees
+   - https://github.com/xiaomi-dada/android_kernel_xiaomi_sm8750-modules
+   - https://github.com/LineageOS/android_hardware_xiaomi
+
+   The sibling dada-aosp device, hardware, and kernel repositories orchestrated
+   by this builder are derived from the Xiaomi 15 bring-up work of xiaomi-dada
+   and The LineageOS Project.
